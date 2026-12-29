@@ -18,10 +18,14 @@ const DEFAULTS = {
     openMode: 'handle',        // 'handle' | 'icon'
     swipeOpen: true,           // handle mode: swipe the handle up to open, swipe the drawer's grab bar down to close
     handlePos: 'auto',         // 'auto' | 'center' | 'left' | 'right'
-    profileId: '',             // connection profile for organizing ('' = current API)
+    profileId: '',             // what organizes: '' = current API, a connection profile's id, or 'api:<provider>' with orgModel
+    orgModel: '',
+    orgMaxTokens: 6000,        // longest answer per organize batch (thinking counts too)
+    orgFast: true,             // organize without the model's thinking step
     qrProfileId: '',           // connection profile to switch to while a QR runs ('' = stay as is)
     // chat completion settings used only while a QR runs; toggles: preset name -> { prompt id: on/off } that differ from the preset
-    qrRun: { source: '', model: '', preset: '', toggles: {} },
+    // maxTokens: longest answer for a QR run (0 = what the preset says)
+    qrRun: { source: '', model: '', preset: '', toggles: {}, maxTokens: 0 },
     tabOrder: [],              // user-defined tab order (tab ids)
     hiddenTabs: [],            // tab ids the user hid
     hiddenQrs: [],             // single QR keys hidden from the shelf only
@@ -440,7 +444,7 @@ async function loadOai() {
 const runConf = () => {
     // filled in place: the settings sheet holds on to this object while it is open
     const conf = (S().qrRun ??= {});
-    conf.source ??= ''; conf.model ??= ''; conf.preset ??= ''; conf.toggles ??= {};
+    conf.source ??= ''; conf.model ??= ''; conf.preset ??= ''; conf.toggles ??= {}; conf.maxTokens ??= 0;
     return conf;
 };
 /** Name of the setting that holds a provider's model, or null when this SillyTavern doesn't know it. */
@@ -496,7 +500,7 @@ async function useRunSettings() {
     const conf = runConf();
     const c = ctx();
     const oai = c.chatCompletionSettings;
-    if (!conf.source && !conf.preset && !Object.keys(conf.toggles[oai.preset_settings_openai] ?? {}).length) return null;
+    if (!conf.source && !conf.preset && !conf.maxTokens && !Object.keys(conf.toggles[oai.preset_settings_openai] ?? {}).length) return null;
     if (c.mainApi !== 'openai') { toastr.info('QR용 모델·프리셋은 채팅 완성(Chat Completion) 연결에서만 쓸 수 있어서, 지금 연결 그대로 실행했어요.'); return null; }
     const mod = await loadOai();
     if (!mod.settingsToUpdate) { toastr.warning('이 실리태번 버전에서는 QR용 모델·프리셋을 쓸 수 없어요. 실리태번을 업데이트해 주세요.'); return null; }
@@ -516,6 +520,7 @@ async function useRunSettings() {
         const flips = new Map(changed.map(x => [x.id, x.on]));
         next.prompt_order = [{ character_id: PROMPT_ORDER_ID, order: promptOrder(preset.data).map(o => ({ ...o, enabled: flips.get(o.identifier) ?? o.enabled })) }];
     }
+    if (conf.maxTokens) next.openai_max_tokens = conf.maxTokens;
     const modelKey = conf.source ? modelSetting(conf.source) : null;
     if (modelKey) {
         if (conf.source !== oai.chat_completion_source) {
@@ -544,6 +549,9 @@ async function useRunSettings() {
     };
 }
 
+/** A whole number of tokens typed by the user, or 0 when the box is empty or not a number. */
+const tokenCount = v => { const n = Math.floor(Number(v)); return n > 0 ? Math.min(n, 1000000) : 0; };
+
 /** The settings block: provider, model, preset, and the preset's toggles folded away. */
 async function renderRunBox(box) {
     try { await loadOai(); } catch (e) { console.error(LOG, 'openai.js', e); }
@@ -567,6 +575,8 @@ async function renderRunBox(box) {
         ${conf.source ? `<label>모델 <select class="qrs-in" data-run="model">${models.map(m => opt(m, m, !typed && m === conf.model)).join('')}${opt('\u0001', '직접 쓰기…', typed)}</select></label>
           ${typed ? `<label>모델 이름 <input class="qrs-in" data-run="typed" value="${esc(conf.model)}" placeholder="API에서 쓰는 모델 이름 그대로"></label>` : ''}` : ''}
         <label>프리셋 <select class="qrs-in" data-run="preset">${opt('', `채팅이랑 똑같이 (${chatPreset})`, !conf.preset)}${conf.preset && !names.includes(conf.preset) ? opt(conf.preset, `${conf.preset} (없어짐)`, true) : ''}${names.map(n => opt(n, n, n === conf.preset)).join('')}</select></label>
+        <label>최대 응답 토큰 <small>(비우면 프리셋 값 그대로)</small> <input type="number" inputmode="numeric" min="1" step="1" class="qrs-in" data-run="tokens" value="${conf.maxTokens || ''}" placeholder="${esc(runPreset(conf)?.data?.openai_max_tokens ?? '')}"></label>
+        <div class="qrs-help">QR 결과가 중간에 잘리거나 아예 안 나오면 이 숫자를 올려보세요. 추론하는 모델은 <b>추론에 쓴 토큰도 여기에 들어가서</b> 넉넉하게 잡아야 해요.</div>
         <details class="qrs-more qrs-run-toggles" ${wasOpen ? 'open' : ''}><summary></summary>
           <div class="qrs-help">QR을 돌릴 때만 이렇게 켜고 꺼요. 프리셋 원본과 채팅에 쓰는 토글은 그대로예요.</div>
           <input type="search" class="qrs-in" placeholder="토글 찾기" data-run-find>
@@ -608,9 +618,36 @@ async function renderRunBox(box) {
         if (k === 'source') { conf.source = inp.value; conf.model = inp.value ? runModels(inp.value)[0] ?? '' : ''; box._typing = !!inp.value && !conf.model; }
         else if (k === 'model') { if (inp.value === '\u0001') { box._typing = true; } else conf.model = inp.value; }
         else if (k === 'typed') { conf.model = inp.value.trim(); box._typing = true; }
+        else if (k === 'tokens') { conf.maxTokens = tokenCount(inp.value); inp.value = conf.maxTokens || ''; }
         else conf.preset = inp.value;
         save();
-        if (k !== 'typed') renderRunBox(box);
+        if (k !== 'typed' && k !== 'tokens') renderRunBox(box);
+    }));
+}
+/** What organizes the QRs: the current API, another provider and model, or a connection profile. */
+async function renderOrgBox(box) {
+    try { await loadOai(); } catch (e) { console.error(LOG, 'openai.js', e); }
+    if (!box.isConnected) return;
+    const s = S();
+    const opt = (v, text, on) => `<option value="${esc(v)}" ${on ? 'selected' : ''}>${esc(text)}</option>`;
+    const own = String(s.profileId ?? '').startsWith('api:') ? s.profileId.slice(4) : '';
+    const sources = oaiMod?.settingsToUpdate ? runSources() : [];
+    if (own && !sources.some(x => x.id === own)) sources.push({ id: own, name: `${own} (키 없음)` });
+    const models = own ? runModels(own) : [];
+    const typed = !!own && (box._typing || (!!s.orgModel && !models.includes(s.orgModel)));
+    box.innerHTML = `<label>정리에 쓸 AI <select class="qrs-in" data-org="who">${opt('', '지금 연결된 API · 모델 그대로', !s.profileId)}
+          ${sources.length ? `<optgroup label="API · 모델 고르기">${sources.map(x => opt(`api:${x.id}`, x.name, x.id === own)).join('')}</optgroup>` : ''}
+          ${connectionProfiles().length ? `<optgroup label="연결 프로필">${connectionProfiles().map(p => opt(p.id, `🔌 ${p.name}`, p.id === s.profileId)).join('')}</optgroup>` : ''}</select></label>
+        ${own ? `<label>모델 <select class="qrs-in" data-org="model">${models.map(m => opt(m, m, !typed && m === s.orgModel)).join('')}${opt('\u0001', '직접 쓰기…', typed)}</select></label>
+          ${typed ? `<label>모델 이름 <input class="qrs-in" data-org="typed" value="${esc(s.orgModel)}" placeholder="API에서 쓰는 모델 이름 그대로"></label>` : ''}` : ''}`;
+    box.querySelectorAll('[data-org]').forEach(inp => inp.addEventListener('change', () => {
+        const k = inp.dataset.org;
+        box._typing = false;
+        if (k === 'who') { s.profileId = inp.value; s.orgModel = inp.value.startsWith('api:') ? runModels(inp.value.slice(4))[0] ?? '' : ''; box._typing = inp.value.startsWith('api:') && !s.orgModel; }
+        else if (k === 'model') { if (inp.value === '\u0001') box._typing = true; else s.orgModel = inp.value; }
+        else { s.orgModel = inp.value.trim(); box._typing = true; }
+        save();
+        if (k !== 'typed') renderOrgBox(box);
     }));
 }
 const RECENT_MAX = 20;
@@ -670,7 +707,7 @@ async function runQr(item) {
     }
     const conf = runConf();
     // the settings are shared with the chat, so don't switch them under a reply that is being written
-    if (isGenerating() && (conf.source || conf.preset || Object.keys(conf.toggles).length)) { toastr.info('답을 다 받은 뒤에 눌러주세요.'); return; }
+    if (isGenerating() && (conf.source || conf.preset || conf.maxTokens || Object.keys(conf.toggles).length)) { toastr.info('답을 다 받은 뒤에 눌러주세요.'); return; }
     closeDrawer();
     pushRecent(key);
     const c = ctx();
@@ -1982,16 +2019,16 @@ function openSettingsSheet() {
       <div class="qrs-section">
         <div class="qrs-section-title">✨ 한방 정리 <small>${done}/${total} 정리됨</small></div>
         <div class="qrs-help">AI가 QR 내용을 읽고 이름, 한 줄 설명, 카테고리를 붙여요. 원본 QR은 그대로예요.</div>
-        <label>정리에 쓸 연결 <select class="qrs-in" data-k="profileId">
-          <option value="">지금 연결된 API</option>
-          ${connectionProfiles().map(p => `<option value="${esc(p.id)}" ${s.profileId === p.id ? 'selected' : ''}>🔌 ${esc(p.name)}</option>`).join('')}
-        </select></label>
+        <div class="qrs-org-box"></div>
+        <label class="qrs-check"><input type="checkbox" data-k="orgFast" ${s.orgFast !== false ? 'checked' : ''}> ⚡ 추론 끄고 빠르게 정리 <small>(추론을 못 끄는 모델은 가장 낮게)</small></label>
         <label>동시에 보낼 묶음 수 <select class="qrs-in" data-k="concurrency">
           ${[1, 2, 3, 4, 6].map(n => `<option value="${n}" ${Number(s.concurrency ?? 3) === n ? 'selected' : ''}>${n}개${n === 1 ? ' (느리지만 안전)' : n === 3 ? ' (기본)' : n === 6 ? ' (가장 빠름, 요청 한도 주의)' : ''}</option>`).join('')}
         </select></label>
         <label>한 번에 보낼 QR 수 <select class="qrs-in" data-k="batchSize">
           ${[10, 20, 30, 40].map(n => `<option value="${n}" ${Number(s.batchSize) === n ? 'selected' : ''}>${n}개${n === 20 ? ' (기본)' : n === 40 ? ' (빠름, 긴 응답 필요)' : ''}</option>`).join('')}
         </select></label>
+        <label>정리할 때 최대 응답 토큰 <small>(묶음 하나당, 기본 ${DEFAULTS.orgMaxTokens})</small> <input type="number" inputmode="numeric" min="1" step="1" class="qrs-in" data-k="orgMaxTokens" value="${esc(s.orgMaxTokens)}"></label>
+        <div class="qrs-help">"일부 묶음이 실패했어요"가 자주 뜨면 이 숫자를 올리거나, 한 번에 보낼 QR 수를 줄여보세요.</div>
         <div class="qrs-actions">
           <button class="qrs-btn qrs-btn-main" data-act="org-new">새 QR만 정리</button>
           <button class="qrs-btn" data-act="org-all">전부 다시 정리</button>
@@ -2098,11 +2135,13 @@ function openSettingsSheet() {
       </div>`);
 
     void renderRunBox(sheet.querySelector('.qrs-run-box'));
+    void renderOrgBox(sheet.querySelector('.qrs-org-box'));
     sheet.querySelector('[data-size]')?.addEventListener('change', e => setCardSize(e.target.value));
     sheet.querySelector('[data-shelf-height]')?.addEventListener('change', e => setShelfHeight(e.target.value));
     sheet.querySelectorAll('[data-k]').forEach(inp => inp.addEventListener('change', () => {
         const k = inp.dataset.k;
-        s[k] = inp.type === 'checkbox' ? inp.checked : (['favRows', 'batchSize', 'concurrency'].includes(k) ? Number(inp.value) : inp.value);
+        s[k] = inp.type === 'checkbox' ? inp.checked : (['favRows', 'batchSize', 'concurrency'].includes(k) ? Number(inp.value) : k === 'orgMaxTokens' ? tokenCount(inp.value) || DEFAULTS.orgMaxTokens : inp.value);
+        if (k === 'orgMaxTokens') inp.value = s[k];
         save(); dtNames = null; applyLayout();
         if (['charWord', 'userWord', 'showHidden'].includes(k)) {
             drawerDirty = true; // rebuild tabs and cards on the next open too
@@ -3221,8 +3260,10 @@ function cleanForPrompt(text, max = 700) {
 
 function parseJsonArray(text) {
     let t = String(text ?? '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/```(?:json)?/gi, '');
-    const a = t.indexOf('['), b = t.lastIndexOf(']');
-    if (a < 0 || b <= a) return null;
+    const a = t.indexOf('[');
+    if (a < 0) return null;
+    // no closing bracket = the answer was cut off by the token limit; the finished items are still good
+    const b = t.lastIndexOf(']') > a ? t.lastIndexOf(']') : t.length;
     try { return JSON.parse(t.slice(a, b + 1)); } catch { /* fall through */ }
     const out = [];
     for (const m of t.slice(a, b + 1).matchAll(/\{[^{}]*\}/g)) { try { out.push(JSON.parse(m[0])); } catch { /* skip */ } }
@@ -3235,25 +3276,69 @@ function connectionProfiles() {
     return (c.extensionSettings.connectionManager?.profiles ?? []).filter(p => p?.id && p?.name);
 }
 
+/** Request fields that turn thinking off, or as low as the model allows, in the form this provider expects. */
+async function noThinking(source, model) {
+    const oai = ctx().chatCompletionSettings;
+    // one provider's older models don't think unless an effort is given; its 5 series always does, so ask for the least
+    const effort = source === 'claude' && !/claude-(fable|opus-5|sonnet-5|haiku-5)/.test(model) ? 'auto' : 'min';
+    const settings = { ...structuredClone(oai), chat_completion_source: source, reasoning_effort: effort, show_thoughts: false, reverse_proxy: '', proxy_password: '' };
+    // only builds a request to read the values from it; nothing is sent
+    const { generate_data: d } = await oaiMod.createGenerationParameters(settings, model, 'quiet', [{ role: 'user', content: '-' }]);
+    // these can't stop thinking, whichever provider passes the request on; "low" is accepted by all of them
+    const always = /gemini-(4|3|2\.5-pro|helium)/.test(model) && d.reasoning_effort === 'none';
+    return { reasoning_effort: always ? 'low' : d.reasoning_effort, include_reasoning: false };
+}
+/** Model -> how much thinking it accepted: 1 = short thinking, 2 = only the chat's own setting. Unlisted: none (or its minimum). */
+const thinkingStep = new Map();
+
 async function askAI(systemPrompt, prompt) {
     const c = ctx();
-    const profileId = S().profileId;
-    let res;
-    if (profileId && connectionProfiles().some(p => p.id === profileId) && c.ConnectionManagerRequestService?.sendRequest) {
-        const out = await c.ConnectionManagerRequestService.sendRequest(profileId, [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: prompt },
-        ], 6000,
+    const s = S();
+    const oai = c.chatCompletionSettings;
+    const messages = [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }];
+    const MAX = tokenCount(s.orgMaxTokens) || DEFAULTS.orgMaxTokens;
+    await loadOai().catch(() => null);
+    const canBuild = typeof oaiMod?.createGenerationParameters === 'function';
+    const profile = connectionProfiles().find(p => p.id === s.profileId);
+    const own = String(s.profileId ?? '').startsWith('api:') ? s.profileId.slice(4) : '';
+    let source, model, send;
+    if (profile && c.ConnectionManagerRequestService?.sendRequest) {
+        source = c.CONNECT_API_MAP?.[profile.api]?.source;
+        model = profile.model;
         // Keep the profile's preset: it carries connection details such as Vertex AI's auth mode
         // (without it Vertex falls back to "Express mode" and asks for an API key). Only its
-        // generation settings are applied, never its prompts. Ask for short thinking to stay fast.
-        { includePreset: true, includeInstruct: false },
-        { reasoning_effort: 'low' });
-        res = typeof out === 'string' ? out : (out?.content ?? '');
+        // generation settings are applied, never its prompts.
+        send = extra => c.ConnectionManagerRequestService.sendRequest(profile.id, messages, MAX, { includePreset: true, includeInstruct: false }, extra ?? { reasoning_effort: 'low' });
+    } else if (canBuild && c.ChatCompletionService?.presetToGeneratePayload && (own || c.mainApi === 'openai')) {
+        source = own || oai.chat_completion_source;
+        model = (own && s.orgModel) || oai[modelSetting(source)] || c.getChatCompletionModel?.();
+        // Built from a copy of the chat's settings. generateRaw() changes the live response length while it
+        // works, and several batches at once could leave the chat with this request's length.
+        const isOther = source !== oai.chat_completion_source;
+        const custom = source === 'custom' && oai.custom_provider_state?.active ? oaiMod.captureCurrentCustomConnection?.() : undefined;
+        send = async extra => c.ChatCompletionService.sendRequest(await c.ChatCompletionService.presetToGeneratePayload({}, isOther ? { reverse_proxy: '', proxy_password: '' } : {},
+            { messages, model, chat_completion_source: source, max_tokens: MAX, stream: false, ...extra }, custom), true);
     } else {
-        res = await c.generateRaw({ systemPrompt, prompt, responseLength: 6000 });
+        send = () => c.generateRaw({ systemPrompt, prompt, responseLength: MAX });
     }
-    return parseJsonArray(res);
+    const id = `${source}|${model}`;
+    let out;
+    if (s.orgFast !== false && canBuild && source) {
+        // some models refuse to skip thinking and some refuse the setting altogether: step up only as far as needed
+        const steps = [() => noThinking(source, model), () => ({ reasoning_effort: 'low', include_reasoning: false }), () => undefined];
+        for (let step = thinkingStep.get(id) ?? 0; ; step++) {
+            try {
+                out = await send(await steps[step]());
+                if (step) thinkingStep.set(id, step);
+                break;
+            } catch (e) {
+                // a rate limit has nothing to do with thinking, and asking again would only make it worse
+                if (step >= steps.length - 1 || /429|rate.?limit|quota|too many/i.test(String(e?.message ?? e))) throw e;
+                console.warn(LOG, 'the model refused this thinking setting, trying the next one', e);
+            }
+        }
+    } else out = await send();
+    return parseJsonArray(typeof out === 'string' ? out : (out?.content ?? ''));
 }
 
 function setsSystemPrompt(lang) {
@@ -3321,11 +3406,25 @@ async function organize(force, onlyCat = null) {
     let failed = 0;
     let firstError = '';
     try {
-        // 1) set scopes
+        // QRs with the same label and text need only one answer; a copy of an organized QR takes over its labels
+        const todo = collect().filter(i => {
+            if (onlyCat) return i.section === 'general' && i.meta?.cat === onlyCat && !i.meta?.manual;
+            return force ? (String(i.qr.message ?? '').trim() && !i.meta?.manual) : needsOrganize(i);
+        });
+        if (onlyCat && !todo.length) { toastr.info(`'${onlyCat}'에 다시 정리할 QR이 없어요.`); return; }
+        const same = new Map(); // text hash -> QRs waiting for that answer
+        const known = new Map(force || onlyCat ? [] : Object.values(s.meta).filter(m => m?.hash && m.name && cats.some(x => x.label === m.cat)).map(m => [m.hash, m]));
+        for (const it of todo) {
+            const h = qrHash(it.qr);
+            if (known.has(h)) { const { name, desc, cat, result } = known.get(h); s.meta[it.key] = { name, desc, cat, result: result ?? '', hash: h }; continue; }
+            if (!same.has(h)) same.set(h, []);
+            same.get(h).push(it);
+        }
+        const ask = [...same.values()].map(list => list[0]);
+
+        // set scopes; they don't change what is asked about each QR, so both kinds of batches go out together
         const sets = onlyCat ? [] : allSets().filter(set => force || !s.setInfo[set.name]?.scope);
-        for (let i = 0; i < sets.length && !stopOrganize; i += 15) {
-            const chunk = sets.slice(i, i + 15);
-            showProgress(`세트 성격 파악 중… (${Math.min(i + 15, sets.length)}/${sets.length})`, i / Math.max(sets.length, 1) * 0.15);
+        const runSets = async (chunk) => {
             const prompt = 'Quick Reply sets:\n' + chunk.map((set, j) => {
                 const samples = set.qrList.filter(q => q.message?.trim()).slice(0, 5)
                     .map(q => `  - ${q.label}: ${cleanForPrompt(q.message, 160)}`).join('\n');
@@ -3340,17 +3439,10 @@ async function organize(force, onlyCat = null) {
                 }
             } catch (e) { failed++; firstError ||= String(e?.message ?? e).slice(0, 160); console.error(LOG, e); }
             save();
-        }
+        };
 
-        // 2) QR labels
-        const todo = collect().filter(i => {
-            if (onlyCat) return i.section === 'general' && i.meta?.cat === onlyCat && !i.meta?.manual;
-            return force ? (String(i.qr.message ?? '').trim() && !i.meta?.manual) : needsOrganize(i);
-        });
-        if (onlyCat && !todo.length) { toastr.info(`'${onlyCat}'에 다시 정리할 QR이 없어요.`); return; }
         const size = Math.max(5, Math.min(40, Number(s.batchSize) || 20));
-        const chunks = [];
-        for (let i = 0; i < todo.length; i += size) chunks.push(todo.slice(i, i + size));
+        const slices = (list, n) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => list.slice(i * n, i * n + n));
         let doneCount = 0;
         const runChunk = async (chunk) => {
             const prompt = 'Quick Replies to organize:\n\n' + chunk.map((it, j) =>
@@ -3362,19 +3454,21 @@ async function organize(force, onlyCat = null) {
                     const it = chunk[Number(r.k) - 1];
                     if (!it) continue;
                     const cat = cats.find(c => c.label === r.cat)?.label ?? cats.find(c => String(r.cat ?? '').includes(c.label) || c.label.includes(String(r.cat ?? '').trim()))?.label ?? '';
-                    s.meta[it.key] = { name: String(r.name ?? '').slice(0, 30), desc: String(r.desc ?? '').slice(0, 120), cat, result: r.result === 'story' ? 'story' : (r.result === 'aside' ? 'aside' : ''), hash: hash(it.qr.label + it.qr.message) };
+                    const h = qrHash(it.qr);
+                    for (const twin of same.get(h)) s.meta[twin.key] = { name: String(r.name ?? '').slice(0, 30), desc: String(r.desc ?? '').slice(0, 120), cat, result: r.result === 'story' ? 'story' : (r.result === 'aside' ? 'aside' : ''), hash: h };
                 }
             } catch (e) { failed++; firstError ||= String(e?.message ?? e).slice(0, 160); console.error(LOG, e); }
             save();
             doneCount += chunk.length;
-            showProgress(`QR 정리 중… ${doneCount}/${todo.length}`, 0.15 + (doneCount / Math.max(todo.length, 1)) * 0.85);
+            showProgress(`QR 정리 중… ${doneCount}/${ask.length}`, doneCount / Math.max(ask.length, 1));
         };
         // several batches at once: the wait is mostly the model thinking, so parallel requests finish much sooner
         const workers = Math.max(1, Math.min(6, Number(s.concurrency) || 3));
-        showProgress(`QR 정리 중… 0/${todo.length} (동시에 ${workers}묶음씩)`, 0.15);
+        const jobs = [...slices(sets, 15).map(x => () => runSets(x)), ...slices(ask, size).map(x => () => runChunk(x))];
+        showProgress(`QR 정리 중… 0/${ask.length} (동시에 ${workers}묶음씩)`, 0);
         let next = 0;
-        await Promise.all(Array.from({ length: Math.min(workers, chunks.length) }, async () => {
-            while (!stopOrganize && next < chunks.length) await runChunk(chunks[next++]);
+        await Promise.all(Array.from({ length: Math.min(workers, jobs.length) }, async () => {
+            while (!stopOrganize && next < jobs.length) await jobs[next++]();
         }));
     } finally {
         organizing = false;
