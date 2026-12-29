@@ -809,7 +809,8 @@ async function markRun(start, item) {
             const mesEl = document.querySelector(`#chat .mes[mesid="${i}"]`);
             if (mesEl) mesEl.setAttribute('ch_name', rename);
         }
-        if (s.hideFromMemory) setHidden(i, true);
+        // a send-mode instruction is only plumbing: hidden even when results stay visible
+        if (s.hideFromMemory || m.extra.qrShelf.instr) setHidden(i, true);
         n++;
     }
     if (n) {
@@ -2145,8 +2146,11 @@ function openSettingsSheet() {
       <div class="qrs-section">
         <div class="qrs-section-title">🧺 보관함</div>
         <label class="qrs-check"><input type="checkbox" data-k="autoArchive" ${s.autoArchive ? 'checked' : ''}> 책장에서 돌린 QR 결과는 다음 메시지 보낼 때 보관함으로</label>
-        <label class="qrs-check"><input type="checkbox" data-k="excludePending" ${s.excludePending ? 'checked' : ''}> 치우기 전에도 다음 답변에는 QR 결과 안 읽히게</label>
-        <label class="qrs-check"><input type="checkbox" data-k="hideFromMemory" ${s.hideFromMemory ? 'checked' : ''}> QR 결과가 나오자마자 기억·요약 확장에서 숨기기</label>
+        <label class="qrs-check"><input type="checkbox" data-k="hideFromMemory" ${s.hideFromMemory ? 'checked' : ''}> QR 답을 눈 감긴 채로 받기 <small>(AI와 기억·요약 확장이 안 읽어요)</small></label>
+        <div class="qrs-eye-open" ${s.hideFromMemory ? 'hidden' : ''}>
+          <div class="qrs-help">👁 QR 답이 눈 뜬 채로 와서, 다음 답변을 쓸 때 AI가 읽어요. 기억·요약 확장에도 들어갈 수 있어요. 보관함으로 옮겨지면 더는 안 읽으니, 계속 읽히게 하려면 답 아래 <b>📌 남기기</b>를 눌러주세요.</div>
+          <label class="qrs-check"><input type="checkbox" data-k="excludePending" ${s.excludePending ? 'checked' : ''}> 눈은 떠 있어도 AI 답변에는 안 읽히게</label>
+        </div>
         <label class="qrs-check"><input type="checkbox" data-k="archiveSystem" ${s.archiveSystem ? 'checked' : ''}> 시스템 메시지(/sys 메뉴)도 보관함으로</label>
       </div>
       <div class="qrs-section">
@@ -2220,6 +2224,11 @@ function openSettingsSheet() {
         const k = inp.dataset.k;
         s[k] = inp.type === 'checkbox' ? inp.checked : (['favRows', 'batchSize', 'concurrency'].includes(k) ? Number(inp.value) : k === 'orgMaxTokens' ? tokenCount(inp.value) || DEFAULTS.orgMaxTokens : inp.value);
         if (k === 'orgMaxTokens') inp.value = s[k];
+        if (k === 'hideFromMemory') {
+            s.excludePending = s.hideFromMemory; // open eyes mean the AI reads it, unless the user then says otherwise
+            sheet.querySelector('.qrs-eye-open').hidden = s.hideFromMemory;
+            sheet.querySelector('[data-k="excludePending"]').checked = s.excludePending;
+        }
         save(); dtNames = null; applyLayout();
         if (['charWord', 'userWord', 'showHidden'].includes(k)) {
             drawerDirty = true; // rebuild tabs and cards on the next open too
@@ -3602,7 +3611,7 @@ async function init() {
         if (m && !m.is_user) applyHiddenFlags(m, true);
     });
     first(ev.MESSAGE_SENT, (id) => {
-        if (!busy || !runAside || !S().hideFromMemory) return;
+        if (!busy || !runAside) return;
         // send mode: the instruction must stay in the prompt for this run's /trigger, so it is only
         // flagged for summarizers now and fully hidden when the run ends (markRun)
         const m = ctx().chat[Number(id)];
