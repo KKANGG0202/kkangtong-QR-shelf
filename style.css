@@ -717,3 +717,16 @@ body.qrs-swipe .qrs-grab + .qrs-top { padding-top: 2px; }
 .qrs-run-toggle.is-changed span { color: var(--qrs-accent); font-weight: bold; }
 .qrs-run-list mark { background: rgba(255, 200, 40, 0.45); color: inherit; border-radius: 3px; }
 .qrs-btn:disabled { opacity: 0.4; cursor: default; }
+.qrs-run-modes { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 12px; }
+.qrs-section label.qrs-run-mode { flex-direction: row; align-items: center; gap: 10px; margin: 0; padding: 9px 12px; border: 1px solid var(--qrs-border); border-radius: 10px; cursor: pointer; }
+.qrs-section label.qrs-run-mode.on { border-color: var(--qrs-accent); }
+.qrs-run-mode input { flex: 0 0 auto; margin: 0; }
+.qrs-run-mode b, .qrs-run-mode small { display: block; }
+.qrs-run-mode small { opacity: 0.7; font-weight: normal; }
+/* a fixed number of cards per row; search results keep their wide cards so the matching text stays readable */
+#qrs_root[data-cols][data-card-size] .qrs-list:not(.qrs-hits) .qrs-grid { grid-template-columns: repeat(var(--qrs-cols), minmax(0, 1fr)); }
+.qrs-run-profile:not(:empty) { margin: 8px 0; padding: 8px 12px; border: 1px solid var(--qrs-border); border-radius: 10px; font-size: 0.88em; }
+.qrs-run-profile div { display: flex; gap: 10px; padding: 2px 0; }
+.qrs-run-profile span { flex: 0 0 48px; opacity: 0.6; }
+.qrs-run-profile b { overflow-wrap: anywhere; }
+.qrs-run-profile .is-none { font-weight: normal; opacity: 0.7; }

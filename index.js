@@ -25,6 +25,7 @@ const DEFAULTS = {
     qrProfileId: '',           // connection profile to switch to while a QR runs ('' = stay as is)
     // chat completion settings used only while a QR runs; toggles: preset name -> { prompt id: on/off } that differ from the preset
     // maxTokens: longest answer for a QR run (0 = what the preset says)
+    // mode: 'chat' (as the chat) | 'pick' (the fields below) | 'profile' (qrProfileId); set on first use, so older settings carry over
     qrRun: { source: '', model: '', preset: '', toggles: {}, maxTokens: 0 },
     tabOrder: [],              // user-defined tab order (tab ids)
     hiddenTabs: [],            // tab ids the user hid
@@ -421,7 +422,7 @@ async function switchProfileByName(name) {
  * or null when nothing was switched.
  */
 async function switchToQrProfile() {
-    const target = profileNameById(S().qrProfileId);
+    const target = runConf().mode === 'profile' ? profileNameById(S().qrProfileId) : null;
     if (!target) return null;
     const now = await currentProfileName();
     if (now === target) return null;
@@ -445,6 +446,7 @@ const runConf = () => {
     // filled in place: the settings sheet holds on to this object while it is open
     const conf = (S().qrRun ??= {});
     conf.source ??= ''; conf.model ??= ''; conf.preset ??= ''; conf.toggles ??= {}; conf.maxTokens ??= 0;
+    conf.mode ??= conf.source || conf.preset || conf.maxTokens || Object.keys(conf.toggles).length ? 'pick' : S().qrProfileId ? 'profile' : 'chat';
     return conf;
 };
 /** Name of the setting that holds a provider's model, or null when this SillyTavern doesn't know it. */
@@ -500,6 +502,7 @@ async function useRunSettings() {
     const conf = runConf();
     const c = ctx();
     const oai = c.chatCompletionSettings;
+    if (conf.mode !== 'pick') return null;
     if (!conf.source && !conf.preset && !conf.maxTokens && !Object.keys(conf.toggles[oai.preset_settings_openai] ?? {}).length) return null;
     if (c.mainApi !== 'openai') { toastr.info('QR용 모델·프리셋은 채팅 완성(Chat Completion) 연결에서만 쓸 수 있어서, 지금 연결 그대로 실행했어요.'); return null; }
     const mod = await loadOai();
@@ -549,6 +552,13 @@ async function useRunSettings() {
     };
 }
 
+/** What a connection profile switches; one saved without a preset leaves the chat's preset in use. */
+function profileInfoHtml(profile) {
+    if (!profile) return '';
+    const row = (name, value, none) => `<div><span>${name}</span><b class="${value ? '' : 'is-none'}">${esc(value || none)}</b></div>`;
+    return row('API', profile.api, '저장 안 됨 · 채팅 그대로') + row('모델', profile.model, '저장 안 됨 · 채팅 그대로') + row('프리셋', profile.preset, '저장 안 됨 · 채팅 프리셋 그대로');
+}
+
 /** A whole number of tokens typed by the user, or 0 when the box is empty or not a number. */
 const tokenCount = v => { const n = Math.floor(Number(v)); return n > 0 ? Math.min(n, 1000000) : 0; };
 
@@ -557,11 +567,29 @@ async function renderRunBox(box) {
     try { await loadOai(); } catch (e) { console.error(LOG, 'openai.js', e); }
     if (!box.isConnected) return;
     const c = ctx();
-    if (c.mainApi !== 'openai' || !oaiMod?.settingsToUpdate) {
-        box.innerHTML = '<div class="qrs-help">채팅 완성(Chat Completion) API에 연결했을 때 고를 수 있어요.</div>';
+    const conf = runConf();
+    const modes = [['chat', '채팅이랑 똑같이', '지금 채팅에 쓰는 모델과 프리셋으로 돌려요.'],
+        ['pick', '모델 · 프리셋 직접 고르기', 'QR을 돌릴 때만 아래에서 고른 걸 써요.'],
+        ['profile', '연결 프로필로 바꾸기', '프로필에 저장된 API · 모델 · 프리셋으로 잠깐 바꿨다가, QR이 끝나면 채팅용으로 돌아와요.']];
+    const modeHtml = `<div class="qrs-run-modes" role="radiogroup">${modes.map(([id, name, help]) => `<label class="qrs-run-mode ${conf.mode === id ? 'on' : ''}"><input type="radio" name="qrs_run_mode" value="${id}" ${conf.mode === id ? 'checked' : ''}><span><b>${name}</b><small>${help}</small></span></label>`).join('')}</div>`;
+    const bindModes = () => box.querySelectorAll('.qrs-run-mode input').forEach(r => r.addEventListener('change', () => { conf.mode = r.value; save(); renderRunBox(box); }));
+    if (conf.mode !== 'pick') {
+        const profiles = connectionProfiles();
+        const chosen = S().qrProfileId;
+        box.innerHTML = modeHtml + (conf.mode === 'chat' ? '' : !profiles.length ? '<div class="qrs-help">저장된 연결 프로필이 없어요.</div>' : `
+          <label>연결 프로필 <select class="qrs-in" data-run-profile><option value="">골라주세요</option>${profiles.map(x => `<option value="${esc(x.id)}" ${x.id === chosen ? 'selected' : ''}>🔌 ${esc(x.name)}</option>`).join('')}</select></label>
+          <div class="qrs-run-profile">${profileInfoHtml(profiles.find(x => x.id === chosen))}</div>
+          <div class="qrs-help">⚠️ 채팅에 쓰는 연결도 <b>프로필로 저장해서 골라둬야</b> 원래대로 돌아올 수 있어요. 안 그러면 바꾸지 않고 채팅 설정 그대로 돌려요.<br>
+            ⚠️ 채팅 프리셋이나 토글을 고치고 <b>저장하지 않았다면</b>, 돌아올 때 저장된 값으로 되돌아가요. 프리셋은 꼭 저장해 두세요.</div>`);
+        bindModes();
+        box.querySelector('[data-run-profile]')?.addEventListener('change', e => { S().qrProfileId = e.target.value; save(); renderRunBox(box); });
         return;
     }
-    const conf = runConf();
+    if (c.mainApi !== 'openai' || !oaiMod?.settingsToUpdate) {
+        box.innerHTML = `${modeHtml}<div class="qrs-help">채팅 완성(Chat Completion) API에 연결했을 때 고를 수 있어요.</div>`;
+        bindModes();
+        return;
+    }
     const wasOpen = !!box.querySelector('.qrs-run-toggles')?.open;
     const sources = runSources();
     if (conf.source && !sources.some(x => x.id === conf.source)) sources.push({ id: conf.source, name: `${conf.source} (키 없음)` });
@@ -570,7 +598,7 @@ async function renderRunBox(box) {
     const names = runPresetNames();
     const chatPreset = c.chatCompletionSettings.preset_settings_openai;
     const opt = (v, text, on) => `<option value="${esc(v)}" ${on ? 'selected' : ''}>${esc(text)}</option>`;
-    box.innerHTML = `
+    box.innerHTML = `${modeHtml}
         <label>API <select class="qrs-in" data-run="source">${opt('', '채팅이랑 똑같이', !conf.source)}${sources.map(x => opt(x.id, x.name, x.id === conf.source)).join('')}</select></label>
         ${conf.source ? `<label>모델 <select class="qrs-in" data-run="model">${models.map(m => opt(m, m, !typed && m === conf.model)).join('')}${opt('\u0001', '직접 쓰기…', typed)}</select></label>
           ${typed ? `<label>모델 이름 <input class="qrs-in" data-run="typed" value="${esc(conf.model)}" placeholder="API에서 쓰는 모델 이름 그대로"></label>` : ''}` : ''}
@@ -583,6 +611,7 @@ async function renderRunBox(box) {
           <div class="qrs-run-list"></div>
           <div class="qrs-actions"><button class="qrs-btn" data-run-reset>프리셋 원래대로</button></div>
         </details>`;
+    bindModes();
     const preset = runPreset(conf);
     const list = box.querySelector('.qrs-run-list'), find = box.querySelector('[data-run-find]');
     const summary = () => {
@@ -707,7 +736,7 @@ async function runQr(item) {
     }
     const conf = runConf();
     // the settings are shared with the chat, so don't switch them under a reply that is being written
-    if (isGenerating() && (conf.source || conf.preset || conf.maxTokens || Object.keys(conf.toggles).length)) { toastr.info('답을 다 받은 뒤에 눌러주세요.'); return; }
+    if (isGenerating() && conf.mode === 'pick') { toastr.info('답을 다 받은 뒤에 눌러주세요.'); return; }
     closeDrawer();
     pushRecent(key);
     const c = ctx();
@@ -1453,6 +1482,20 @@ function applyCardSize() {
     const root = document.getElementById('qrs_root');
     root?.setAttribute('data-card-size', getCardSize());
     root?.setAttribute('data-height', getShelfHeight());
+    const cols = getColumns();
+    root?.toggleAttribute('data-cols', cols > 0);
+    if (cols) root?.style.setProperty('--qrs-cols', String(cols)); else root?.style.removeProperty('--qrs-cols');
+}
+
+const COLS_KEY = 'qrShelf.columns';
+const MAX_COLS = 12;
+/** Cards per row, 0 = as many as fit; per device like the card size. */
+function getColumns() {
+    try { const n = Number(localStorage.getItem(COLS_KEY)); return Number.isInteger(n) && n >= 1 && n <= MAX_COLS ? n : 0; } catch { return 0; }
+}
+function setColumns(v) {
+    try { if (Number(v)) localStorage.setItem(COLS_KEY, v); else localStorage.removeItem(COLS_KEY); } catch { /* ignore */ }
+    applyCardSize();
 }
 
 const HEIGHT_KEY = 'qrShelf.height';
@@ -2058,16 +2101,7 @@ function openSettingsSheet() {
       </div>
       <div class="qrs-section">
         <div class="qrs-section-title">🤖 QR 돌릴 때 쓸 모델 · 프리셋</div>
-        <div class="qrs-help">책장에서 QR을 돌릴 때만 이걸 써요. 채팅에 쓰는 모델과 프리셋은 바뀌지 않아요.</div>
         <div class="qrs-run-box"></div>
-        <details class="qrs-more" ${s.qrProfileId ? 'open' : ''}><summary>연결 프로필로 바꾸기 (예전 방식)</summary>
-          <div class="qrs-help">QR을 돌릴 때 연결 프로필을 통째로 바꿨다가 돌아와요. 주소가 다른 API를 쓸 때만 필요해요. 위에서 고른 모델·프리셋이 있으면 그게 우선이에요.</div>
-          <label><select class="qrs-in" data-k="qrProfileId">
-            <option value="">안 써요</option>
-            ${connectionProfiles().map(p => `<option value="${esc(p.id)}" ${s.qrProfileId === p.id ? 'selected' : ''}>🔌 ${esc(p.name)}</option>`).join('')}
-          </select></label>
-          <div class="qrs-help">⚠️ 채팅 연결도 <b>프로필로 저장된 상태</b>여야 원래대로 돌아올 수 있어요.</div>
-        </details>
       </div>
       <div class="qrs-section">
         <div class="qrs-section-title">🧺 보관함</div>
@@ -2101,6 +2135,10 @@ function openSettingsSheet() {
           <option value="small" ${getCardSize() === 'small' ? 'selected' : ''}>작게: 이모지만, 한 화면에 많이</option>
           <option value="normal" ${getCardSize() === 'normal' ? 'selected' : ''}>보통: 이모지 + 이름</option>
           <option value="large" ${getCardSize() === 'large' ? 'selected' : ''}>크게: 설명까지</option>
+        </select></label>
+        <label>한 줄에 QR 몇 개 <small>(이 기기에만 적용)</small> <select class="qrs-in" data-cols-pick>
+          <option value="0">자동: 화면 폭에 맞춰서</option>
+          ${Array.from({ length: MAX_COLS }, (_, i) => `<option value="${i + 1}" ${getColumns() === i + 1 ? 'selected' : ''}>${i + 1}개</option>`).join('')}
         </select></label>
         <label>여는 방법 <select class="qrs-in" data-k="openMode">
           <option value="handle" ${s.openMode !== 'icon' ? 'selected' : ''}>입력창 위 손잡이</option>
@@ -2137,6 +2175,7 @@ function openSettingsSheet() {
     void renderRunBox(sheet.querySelector('.qrs-run-box'));
     void renderOrgBox(sheet.querySelector('.qrs-org-box'));
     sheet.querySelector('[data-size]')?.addEventListener('change', e => setCardSize(e.target.value));
+    sheet.querySelector('[data-cols-pick]')?.addEventListener('change', e => setColumns(e.target.value));
     sheet.querySelector('[data-shelf-height]')?.addEventListener('change', e => setShelfHeight(e.target.value));
     sheet.querySelectorAll('[data-k]').forEach(inp => inp.addEventListener('change', () => {
         const k = inp.dataset.k;
