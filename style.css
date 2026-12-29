@@ -708,3 +708,12 @@ body.qrs-swipe .qrs-grab + .qrs-top { padding-top: 2px; }
     .qrs-av-foot { justify-content: center; }
     #qrs_archive .qrs-av-foot .qrs-btn-main { flex: 0 1 280px; }
 }
+/* model / preset / toggles for QR runs */
+.qrs-run-list { max-height: 40vh; overflow-y: auto; margin: 8px 0; border: 1px solid var(--qrs-border); border-radius: 10px; padding: 2px 10px; overscroll-behavior: contain; }
+.qrs-section label.qrs-run-toggle { flex-direction: row; align-items: center; gap: 10px; margin: 0; padding: 7px 0; border-bottom: 1px solid var(--qrs-border); cursor: pointer; }
+.qrs-section label.qrs-run-toggle:last-child { border-bottom: 0; }
+.qrs-section label.qrs-run-toggle input { margin: 0; }
+.qrs-run-toggle span { min-width: 0; }
+.qrs-run-toggle.is-changed span { color: var(--qrs-accent); font-weight: bold; }
+.qrs-run-list mark { background: rgba(255, 200, 40, 0.45); color: inherit; border-radius: 3px; }
+.qrs-btn:disabled { opacity: 0.4; cursor: default; }

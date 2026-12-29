@@ -20,6 +20,8 @@ const DEFAULTS = {
     handlePos: 'auto',         // 'auto' | 'center' | 'left' | 'right'
     profileId: '',             // connection profile for organizing ('' = current API)
     qrProfileId: '',           // connection profile to switch to while a QR runs ('' = stay as is)
+    // chat completion settings used only while a QR runs; toggles: preset name -> { prompt id: on/off } that differ from the preset
+    qrRun: { source: '', model: '', preset: '', toggles: {} },
     tabOrder: [],              // user-defined tab order (tab ids)
     hiddenTabs: [],            // tab ids the user hid
     hiddenQrs: [],             // single QR keys hidden from the shelf only
@@ -426,6 +428,191 @@ async function switchToQrProfile() {
     }
     return (await switchProfileByName(target)) ? now : null;
 }
+
+// ---------- model, preset and prompt toggles used only while a QR runs ----------
+const PROMPT_ORDER_ID = 100001; // SillyTavern keeps one shared prompt order under this id
+let oaiMod = null, secretsMod = null;
+async function loadOai() {
+    oaiMod ??= await import('/scripts/openai.js');
+    secretsMod ??= await import('/scripts/secrets.js').catch(() => ({}));
+    return oaiMod;
+}
+const runConf = () => {
+    // filled in place: the settings sheet holds on to this object while it is open
+    const conf = (S().qrRun ??= {});
+    conf.source ??= ''; conf.model ??= ''; conf.preset ??= ''; conf.toggles ??= {};
+    return conf;
+};
+/** Name of the setting that holds a provider's model, or null when this SillyTavern doesn't know it. */
+function modelSetting(source) {
+    const key = { makersuite: 'google_model', azure_openai: 'azure_openai_model' }[source] ?? `${source}_model`;
+    return oaiMod?.settingsToUpdate?.[key] ? key : null;
+}
+/** Providers with a saved key (or that need none), plus the one the chat uses. */
+function runSources() {
+    const now = ctx().chatCompletionSettings.chat_completion_source;
+    const keys = secretsMod?.SECRET_KEYS ?? {}, saved = secretsMod?.secret_state ?? {};
+    const has = name => !!keys[name] && (Array.isArray(saved[keys[name]]) ? saved[keys[name]].length > 0 : !!saved[keys[name]]);
+    const names = new Map([...document.querySelectorAll('#chat_completion_source option')].map(o => [o.value, o.textContent.trim()]));
+    return Object.entries(oaiMod?.chat_completion_sources ?? {})
+        .filter(([name, id]) => names.has(id) && modelSetting(id)
+            && (id === now || has(name) || (id === 'vertexai' && has('VERTEXAI_SERVICE_ACCOUNT')) || (id === 'custom' && ctx().chatCompletionSettings.custom_url)))
+        .map(([, id]) => ({ id, name: names.get(id) }));
+}
+function runModels(source) {
+    const key = modelSetting(source);
+    if (!key) return [];
+    const selector = source === 'custom' ? '#model_custom_select' : oaiMod.settingsToUpdate[key][0];
+    const list = [...document.querySelectorAll(`${selector} option`)].map(o => o.value).filter(Boolean);
+    const now = ctx().chatCompletionSettings[key];
+    return [...new Set([now, ...list].filter(v => typeof v === 'string' && v))];
+}
+const runPresetNames = () => ctx().getPresetManager('openai')?.getAllPresets?.() ?? [];
+/** What the chosen preset (or, with none chosen, the chat's current one) contains. */
+function runPreset(conf = runConf()) {
+    const oai = ctx().chatCompletionSettings;
+    if (!conf.preset) return { name: oai.preset_settings_openai, data: oai, own: false };
+    const data = runPresetNames().includes(conf.preset) ? ctx().getPresetManager('openai').getCompletionPresetByName(conf.preset) : null;
+    return data ? { name: conf.preset, data, own: true } : null;
+}
+function promptOrder(data) {
+    const lists = Array.isArray(data?.prompt_order) ? data.prompt_order : [];
+    return (lists.find(x => String(x?.character_id) === String(PROMPT_ORDER_ID)) ?? lists.findLast(x => Array.isArray(x?.order)))?.order ?? [];
+}
+/** The preset's prompts the user can switch: [{ id, name, base (on in the preset), on }]. Placeholders such as the chat history stay out. */
+function runToggles(preset, conf = runConf()) {
+    const mine = conf.toggles[preset.name] ?? {};
+    const prompts = new Map((preset.data.prompts ?? []).map(x => [x.identifier, x]));
+    return promptOrder(preset.data).filter(o => prompts.has(o.identifier) && !prompts.get(o.identifier).marker)
+        .map(o => ({ id: o.identifier, name: prompts.get(o.identifier).name || o.identifier, base: !!o.enabled, on: mine[o.identifier] ?? !!o.enabled }));
+}
+
+/**
+ * Switch the live settings for one run; returns the function that puts them back, or null when there is nothing to switch.
+ * Nothing on screen is changed. While switched, saving the settings (any extension may trigger it) still writes the
+ * chat's own values, so closing the page in the middle of a run can't leave the QR's settings behind.
+ */
+async function useRunSettings() {
+    const conf = runConf();
+    const c = ctx();
+    const oai = c.chatCompletionSettings;
+    if (!conf.source && !conf.preset && !Object.keys(conf.toggles[oai.preset_settings_openai] ?? {}).length) return null;
+    if (c.mainApi !== 'openai') { toastr.info('QR용 모델·프리셋은 채팅 완성(Chat Completion) 연결에서만 쓸 수 있어서, 지금 연결 그대로 실행했어요.'); return null; }
+    const mod = await loadOai();
+    if (!mod.settingsToUpdate) { toastr.warning('이 실리태번 버전에서는 QR용 모델·프리셋을 쓸 수 없어요. 실리태번을 업데이트해 주세요.'); return null; }
+    const next = {};
+    const preset = runPreset(conf);
+    if (!preset) toastr.warning(`'${esc(conf.preset)}' 프리셋을 찾지 못해서 채팅 프리셋으로 실행했어요.`);
+    if (preset?.own) {
+        // generation settings only: the provider, its address and the preset's extension data stay the chat's
+        for (const [key, [, setting, , isConnection]] of Object.entries(mod.settingsToUpdate)) {
+            if (isConnection || ['extensions', 'prompts', 'prompt_order'].includes(key) || preset.data[key] === undefined) continue;
+            next[setting] = structuredClone(preset.data[key]);
+        }
+        if (Array.isArray(preset.data.prompts)) next.prompts = structuredClone(preset.data.prompts);
+    }
+    const changed = preset ? runToggles(preset, conf).filter(x => x.on !== x.base) : [];
+    if (preset && (preset.own || changed.length) && promptOrder(preset.data).length) {
+        const flips = new Map(changed.map(x => [x.id, x.on]));
+        next.prompt_order = [{ character_id: PROMPT_ORDER_ID, order: promptOrder(preset.data).map(o => ({ ...o, enabled: flips.get(o.identifier) ?? o.enabled })) }];
+    }
+    const modelKey = conf.source ? modelSetting(conf.source) : null;
+    if (modelKey) {
+        if (conf.source !== oai.chat_completion_source) {
+            next.chat_completion_source = conf.source;
+            // a proxy set for the chat's provider must not receive another provider's requests
+            next.reverse_proxy = ''; next.proxy_password = '';
+        }
+        if (conf.model) next[modelKey] = conf.model;
+    }
+    if (!Object.keys(next).length) return null;
+
+    const before = Object.fromEntries(Object.keys(next).map(k => [k, oai[k]]));
+    const setModel = data => { if (conf.model && data?.chat_completion_source === conf.source) data.model = conf.model; };
+    const event = c.eventTypes.CHAT_COMPLETION_SETTINGS_READY;
+    Object.assign(oai, next);
+    // whatever the user changes on screen during the run is kept, so only untouched values are swapped back
+    const restored = () => Object.fromEntries(Object.entries(before).filter(([k]) => oai[k] === next[k]));
+    Object.defineProperty(oai, 'toJSON', { configurable: true, enumerable: false, value() { return { ...this, ...restored() }; } });
+    c.eventSource.on(event, setModel); // named custom providers fill in their own model; the QR's choice wins
+    return () => {
+        c.eventSource.removeListener(event, setModel);
+        const back = restored();
+        delete oai.toJSON;
+        for (const [k, v] of Object.entries(back)) { if (v === undefined) delete oai[k]; else oai[k] = v; }
+        try { mod.promptManager?.render(false); } catch { /* the list redraws itself later */ }
+    };
+}
+
+/** The settings block: provider, model, preset, and the preset's toggles folded away. */
+async function renderRunBox(box) {
+    try { await loadOai(); } catch (e) { console.error(LOG, 'openai.js', e); }
+    if (!box.isConnected) return;
+    const c = ctx();
+    if (c.mainApi !== 'openai' || !oaiMod?.settingsToUpdate) {
+        box.innerHTML = '<div class="qrs-help">채팅 완성(Chat Completion) API에 연결했을 때 고를 수 있어요.</div>';
+        return;
+    }
+    const conf = runConf();
+    const wasOpen = !!box.querySelector('.qrs-run-toggles')?.open;
+    const sources = runSources();
+    if (conf.source && !sources.some(x => x.id === conf.source)) sources.push({ id: conf.source, name: `${conf.source} (키 없음)` });
+    const models = conf.source ? runModels(conf.source) : [];
+    const typed = !!conf.source && (box._typing || (!!conf.model && !models.includes(conf.model)));
+    const names = runPresetNames();
+    const chatPreset = c.chatCompletionSettings.preset_settings_openai;
+    const opt = (v, text, on) => `<option value="${esc(v)}" ${on ? 'selected' : ''}>${esc(text)}</option>`;
+    box.innerHTML = `
+        <label>API <select class="qrs-in" data-run="source">${opt('', '채팅이랑 똑같이', !conf.source)}${sources.map(x => opt(x.id, x.name, x.id === conf.source)).join('')}</select></label>
+        ${conf.source ? `<label>모델 <select class="qrs-in" data-run="model">${models.map(m => opt(m, m, !typed && m === conf.model)).join('')}${opt('\u0001', '직접 쓰기…', typed)}</select></label>
+          ${typed ? `<label>모델 이름 <input class="qrs-in" data-run="typed" value="${esc(conf.model)}" placeholder="API에서 쓰는 모델 이름 그대로"></label>` : ''}` : ''}
+        <label>프리셋 <select class="qrs-in" data-run="preset">${opt('', `채팅이랑 똑같이 (${chatPreset})`, !conf.preset)}${conf.preset && !names.includes(conf.preset) ? opt(conf.preset, `${conf.preset} (없어짐)`, true) : ''}${names.map(n => opt(n, n, n === conf.preset)).join('')}</select></label>
+        <details class="qrs-more qrs-run-toggles" ${wasOpen ? 'open' : ''}><summary></summary>
+          <div class="qrs-help">QR을 돌릴 때만 이렇게 켜고 꺼요. 프리셋 원본과 채팅에 쓰는 토글은 그대로예요.</div>
+          <input type="search" class="qrs-in" placeholder="토글 찾기" data-run-find>
+          <div class="qrs-run-list"></div>
+          <div class="qrs-actions"><button class="qrs-btn" data-run-reset>프리셋 원래대로</button></div>
+        </details>`;
+    const preset = runPreset(conf);
+    const list = box.querySelector('.qrs-run-list'), find = box.querySelector('[data-run-find]');
+    const summary = () => {
+        const all = preset ? runToggles(preset) : [];
+        const n = all.filter(x => x.on !== x.base).length;
+        box.querySelector('summary').textContent = `프롬프트 토글 (${all.filter(x => x.on).length}/${all.length} 켜짐${n ? ` · ${n}개 바꿈` : ''})`;
+        box.querySelector('[data-run-reset]').disabled = !n;
+    };
+    const drawList = () => {
+        const q = find.value.trim().toLowerCase();
+        const shown = preset ? runToggles(preset).filter(x => !q || x.name.toLowerCase().includes(q)) : [];
+        list.innerHTML = shown.length ? shown.map(x => `<label class="qrs-run-toggle ${x.on !== x.base ? 'is-changed' : ''}"><input type="checkbox" data-id="${esc(x.id)}" ${x.on ? 'checked' : ''}><span>${marked(x.name, q)}</span></label>`).join('')
+            : `<div class="qrs-empty">${q ? '찾는 토글이 없어요.' : '이 프리셋에는 토글이 없어요.'}</div>`;
+        summary();
+    };
+    drawList();
+    find.addEventListener('input', drawList);
+    list.addEventListener('change', e => {
+        const id = e.target.dataset.id;
+        const item = runToggles(preset).find(x => x.id === id);
+        if (!item) return;
+        const mine = (conf.toggles[preset.name] ??= {});
+        if (e.target.checked === item.base) delete mine[id]; else mine[id] = e.target.checked;
+        if (!Object.keys(mine).length) delete conf.toggles[preset.name];
+        save();
+        e.target.closest('label').classList.toggle('is-changed', e.target.checked !== item.base);
+        summary();
+    });
+    box.querySelector('[data-run-reset]').addEventListener('click', () => { if (preset) delete conf.toggles[preset.name]; save(); drawList(); });
+    box.querySelectorAll('[data-run]').forEach(inp => inp.addEventListener('change', () => {
+        const k = inp.dataset.run;
+        box._typing = false;
+        if (k === 'source') { conf.source = inp.value; conf.model = inp.value ? runModels(inp.value)[0] ?? '' : ''; box._typing = !!inp.value && !conf.model; }
+        else if (k === 'model') { if (inp.value === '\u0001') { box._typing = true; } else conf.model = inp.value; }
+        else if (k === 'typed') { conf.model = inp.value.trim(); box._typing = true; }
+        else conf.preset = inp.value;
+        save();
+        if (k !== 'typed') renderRunBox(box);
+    }));
+}
 const RECENT_MAX = 20;
 function pushRecent(key) {
     const s = S();
@@ -481,6 +668,9 @@ async function runQr(item) {
         toastr.info('이 QR은 내용이 비어 있어요.');
         return;
     }
+    const conf = runConf();
+    // the settings are shared with the chat, so don't switch them under a reply that is being written
+    if (isGenerating() && (conf.source || conf.preset || Object.keys(conf.toggles).length)) { toastr.info('답을 다 받은 뒤에 눌러주세요.'); return; }
     closeDrawer();
     pushRecent(key);
     const c = ctx();
@@ -491,10 +681,12 @@ async function runQr(item) {
     let usedLastVar = false;
     runInstructions = [];
     let restoreProfile = null;
+    let restoreSettings = null;
     const lang = langFor(item);
     let langSet = false;
     try {
         restoreProfile = await switchToQrProfile();
+        restoreSettings = await useRunSettings();
         if (lang) langSet = setLangPrompt(lang);
         let altered = prepareMessage(qr.message);
         // {{lastMessage}} doesn't skip hidden messages, so it would read a previous QR result still
@@ -515,6 +707,7 @@ async function runQr(item) {
         toastr.error(`QR 실행 중 오류: ${e?.message ?? e}`);
     } finally {
         if (langSet) { try { setLangPrompt(''); } catch { /* ignore */ } }
+        if (restoreSettings) { try { restoreSettings(); } catch (e) { console.error(LOG, 'restore settings', e); } }
         if (restoreProfile) await switchProfileByName(restoreProfile);
         busy = false;
         if (usedLastVar) { try { c.variables.local.del(LAST_VAR); } catch { /* ignore */ } }
@@ -1827,13 +2020,17 @@ function openSettingsSheet() {
           <input class="qrs-in" data-k="qrLangCustom" value="${esc(s.qrLangCustom ?? '')}" placeholder="Spanish"></label>
       </div>
       <div class="qrs-section">
-        <div class="qrs-section-title">🔌 QR 실행용 연결</div>
-        <div class="qrs-help">책장에서 QR을 돌릴 때만 이 연결 프로필(API·모델·프리셋)로 잠깐 바꿨다가, 끝나면 원래 채팅 연결로 돌아와요. 가벼운 모델이나 짧은 프롬프트 프리셋을 쓰면 빠르고 저렴해요.</div>
-        <label><select class="qrs-in" data-k="qrProfileId">
-          <option value="">바꾸지 않기 (지금 채팅 연결 그대로)</option>
-          ${connectionProfiles().map(p => `<option value="${esc(p.id)}" ${s.qrProfileId === p.id ? 'selected' : ''}>🔌 ${esc(p.name)}</option>`).join('')}
-        </select></label>
-        <div class="qrs-help">⚠️ 채팅 연결도 <b>프로필로 저장된 상태</b>여야 원래대로 돌아올 수 있어요. 저장 안 한 연결 설정 변경은 돌아올 때 프로필 값으로 되돌아가요.</div>
+        <div class="qrs-section-title">🤖 QR 돌릴 때 쓸 모델 · 프리셋</div>
+        <div class="qrs-help">책장에서 QR을 돌릴 때만 이걸 써요. 채팅에 쓰는 모델과 프리셋은 바뀌지 않아요.</div>
+        <div class="qrs-run-box"></div>
+        <details class="qrs-more" ${s.qrProfileId ? 'open' : ''}><summary>연결 프로필로 바꾸기 (예전 방식)</summary>
+          <div class="qrs-help">QR을 돌릴 때 연결 프로필을 통째로 바꿨다가 돌아와요. 주소가 다른 API를 쓸 때만 필요해요. 위에서 고른 모델·프리셋이 있으면 그게 우선이에요.</div>
+          <label><select class="qrs-in" data-k="qrProfileId">
+            <option value="">안 써요</option>
+            ${connectionProfiles().map(p => `<option value="${esc(p.id)}" ${s.qrProfileId === p.id ? 'selected' : ''}>🔌 ${esc(p.name)}</option>`).join('')}
+          </select></label>
+          <div class="qrs-help">⚠️ 채팅 연결도 <b>프로필로 저장된 상태</b>여야 원래대로 돌아올 수 있어요.</div>
+        </details>
       </div>
       <div class="qrs-section">
         <div class="qrs-section-title">🧺 보관함</div>
@@ -1900,6 +2097,7 @@ function openSettingsSheet() {
         <div class="qrs-help">QR 이름의 '캐릭터 ○○'·'유저 ○○'를 이 말로 바꿔 보여줘요 (예: 깡통 해리포터 / 깡캐 해리포터). 설명 속 실제 봇·페르소나 이름은 그대로예요. 이미 정리된 것도 바로 바뀌어요.</div>
       </div>`);
 
+    void renderRunBox(sheet.querySelector('.qrs-run-box'));
     sheet.querySelector('[data-size]')?.addEventListener('change', e => setCardSize(e.target.value));
     sheet.querySelector('[data-shelf-height]')?.addEventListener('change', e => setShelfHeight(e.target.value));
     sheet.querySelectorAll('[data-k]').forEach(inp => inp.addEventListener('change', () => {
