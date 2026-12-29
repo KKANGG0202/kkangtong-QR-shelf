@@ -1617,6 +1617,7 @@ function bindCard(node, onTap, onLong, onReorder) {
         ghost.dataset.dx = String(e.clientX - r.left);
         ghost.dataset.dy = String(e.clientY - r.top);
         document.body.append(ghost);
+        makeSolid(ghost);
         node.classList.add('qrs-placeholder');
         // moving the node in the DOM drops pointer capture, so follow the pointer on the document
         document.addEventListener('pointermove', docMove, true);
@@ -1759,6 +1760,34 @@ function renderArchiveBadge() {
     if (n && !n.dataset.other) n.textContent = `${(ctx().chatMetadata?.qrShelfArchive ?? []).length}개`;
 }
 
+// ---------- solid background for layers drawn over text ----------
+function rgbOf(color) {
+    const m = String(color).match(/^rgba?\(([^)]+)\)$/);
+    if (m) return m[1].split(/[\s,/]+/).slice(0, 3).map(Number);
+    // any other notation (oklch, color-mix…): let a canvas work it out
+    const c2 = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d');
+    c2.fillStyle = color; c2.fillRect(0, 0, 1, 1);
+    return [...c2.getImageData(0, 0, 1, 1).data].slice(0, 3);
+}
+/**
+ * Many themes use see-through panel colors. That is fine for a panel over the chat, but a menu or sheet over other
+ * text becomes unreadable (and a blur inside an already blurred panel does nothing). Give the layer the theme's color
+ * without its transparency; when that color can't carry the text, plain dark or white.
+ */
+function makeSolid(node) {
+    const probe = document.createElement('span');
+    probe.style.cssText = 'display:none;color:var(--qrs-bg)';
+    node.append(probe);
+    const bg = rgbOf(getComputedStyle(probe).color);
+    probe.style.color = 'var(--qrs-fg)';
+    const fg = rgbOf(getComputedStyle(probe).color);
+    probe.remove();
+    const light = rgb => rgb.map(v => v / 255).map(v => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const a = light(bg), b = light(fg);
+    const readable = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 3;
+    node.style.setProperty('--qrs-solid', readable ? `rgb(${bg.join(', ')})` : b > 0.4 ? '#1e1e1e' : '#fff');
+}
+
 // ---------- sheets ----------
 function openSheet(html) {
     const d = document.getElementById('qrs_drawer');
@@ -1770,6 +1799,7 @@ function openSheet(html) {
     sheet.addEventListener('click', e => { if (e.target === sheet && Date.now() - openedAt > 450) sheet.remove(); });
     sheet.querySelector('.qrs-sheet-close').addEventListener('click', () => sheet.remove());
     d.append(sheet);
+    makeSolid(sheet);
     return sheet;
 }
 
@@ -1861,7 +1891,10 @@ function openDetail(item) {
 }
 
 // ---------- add QRs from the shelf ----------
-const emptyDraft = () => ({ label: '', message: '', set: null, newSet: '', cat: null });
+// SillyTavern saves every QR inside a set, so a QR made without choosing one goes into this set of the shelf's own
+const NO_SET = '\u0001';
+const NO_SET_NAME = '내가 만든 QR';
+const emptyDraft = () => ({ label: '', message: '', set: NO_SET, newSet: '', cat: null });
 let draft = emptyDraft(); // survives closing the sheet, so a half-written QR isn't lost
 const badName = v => !v || /["\\/:*?<>|]/.test(v) || /^\.+$/.test(v);
 /** The server names files after the set without . or space at the end; two sets must not share one file. */
@@ -1876,7 +1909,7 @@ function freeName(name) {
 function openAddSheet() {
     const hidden = new Set(S().hiddenSets ?? []);
     const names = allSets().map(x => x.name).filter(n => !hidden.has(n));
-    if (draft.set === null || (draft.set && !names.includes(draft.set))) draft.set = names[0] ?? '';
+    if (draft.set && draft.set !== NO_SET && !names.includes(draft.set)) draft.set = NO_SET;
     const cat = draft.cat ?? (currentTab?.startsWith('cat:') ? currentTab.slice(4) : '');
     const sheet = openSheet(`
       <div class="qrs-detail-name">➕ QR 넣기</div>
@@ -1891,7 +1924,8 @@ function openAddSheet() {
         <div class="qrs-section-title">✏️ 새로 만들기</div>
         <label>버튼 이름 <input class="qrs-in" data-n="label" value="${esc(draft.label)}" placeholder="예: 💌 편지 쓰기"></label>
         <label>내용 <textarea class="qrs-in" data-n="message" rows="6" placeholder="보낼 글이나 /명령어">${esc(draft.message)}</textarea></label>
-        <label>넣을 세트 <select class="qrs-in" data-n="set">
+        <label>넣을 세트 <small>(몰라도 되면 그대로 두세요)</small> <select class="qrs-in" data-n="set">
+          <option value="${NO_SET}" ${draft.set === NO_SET ? 'selected' : ''}>안 정함 (책장이 알아서 모아둬요)</option>
           ${names.map(n => `<option value="${esc(n)}" ${n === draft.set ? 'selected' : ''}>${esc(n)}</option>`).join('')}
           <option value="" ${draft.set ? '' : 'selected'}>＋ 새 세트 만들기</option></select></label>
         <label data-newset class="${draft.set ? 'qrs-hidden' : ''}">새 세트 이름 <input class="qrs-in" data-n="newSet" value="${esc(draft.newSet)}"></label>
@@ -1953,7 +1987,12 @@ async function createQr(cat) {
     if (!label) { toastr.info('버튼 이름을 써주세요.'); return; }
     if (!draft.message.trim()) { toastr.info('내용을 써주세요.'); return; }
     let name = draft.set;
-    if (!name) {
+    if (name === NO_SET) {
+        name = (sameFileSet(NO_SET_NAME) ?? await api.createSet(NO_SET_NAME)).name;
+        const s = S();
+        s.setInfo[name] ??= { scope: 'general', world: '' }; // a mix of everything: never one bot's or one world's set
+        s.hiddenSets = (s.hiddenSets ?? []).filter(n => n !== name); // or the new QR would not show up
+    } else if (!name) {
         name = draft.newSet.trim();
         if (badName(name)) { toastr.info('새 세트 이름을 써주세요. \\ / : * ? " < > | 는 못 써요.'); return; }
         if (sameFileSet(name)) { toastr.info('같은 이름의 세트가 이미 있어요. 목록에서 골라주세요.'); return; }
@@ -1962,7 +2001,7 @@ async function createQr(cat) {
     const qr = api.createQuickReply(name, label, { message: draft.message });
     const set = api.getSetByName(name);
     putInCategory(set, [qr], cat);
-    draft = { ...emptyDraft(), set: name };
+    draft = { ...emptyDraft(), set: draft.set === NO_SET ? NO_SET : name };
     showInShelf(keyOf(set, qr));
     toastr.success(`'${esc(label)}'을(를) 만들었어요.`);
 }
@@ -2938,6 +2977,7 @@ function openArchive(openRun = null) {
         });
         const box = $1('.qrs-modal-inner');
         box.append(menu);
+        makeSolid(menu);
         const b = button.getBoundingClientRect(), r = box.getBoundingClientRect();
         const below = r.bottom - b.bottom, above = b.top - r.top;
         const up = below < menu.offsetHeight + 12 && above > below;
