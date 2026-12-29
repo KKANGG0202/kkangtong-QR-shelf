@@ -1826,6 +1826,7 @@ function openDetail(item) {
         <button class="qrs-btn" data-act="edit">✏️ 편집</button>
         <button class="qrs-btn" data-act="hideqr" title="이 버튼 하나만 책장에서 안 보이게 해요 (원본은 그대로)">🙈 이 QR만 숨기기</button>
         <button class="qrs-btn" data-act="hideset" title="이 QR이 들어 있는 세트 전체를 책장에서 안 보이게 해요 (원본은 그대로)">🙈 세트 통째로 숨기기</button>
+        <button class="qrs-btn qrs-btn-danger" data-act="deleteqr" title="QR 원본을 아예 지워요">🗑 삭제</button>
       </div>
       <details class="qrs-more"><summary>이름·카테고리 바꾸기</summary>
         <label>이름 <input class="qrs-in" data-f="name" value="${esc(meta.name ?? '')}"></label>
@@ -1867,6 +1868,14 @@ function openDetail(item) {
             save(); sheet.remove(); renderDrawer(); renderFavStrip();
             toastr.success(`'${qr.label}'을(를) 숨겼어요. ⚙️ → 숨긴 항목에서 되돌릴 수 있어요.`);
         }
+        if (act === 'deleteqr') {
+            const name = displayText(meta.name);
+            const ok = await ctx().Popup.show.confirm(`'${esc(qr.label)}${name ? ` · ${esc(name)}` : ''}' QR을 삭제할까요?`, `'${esc(set.name)}' 세트에서 <b>원본까지 지워지고 되돌릴 수 없어요.</b> 책장에서만 안 보이게 하려면 '🙈 이 QR만 숨기기'를 쓰세요.<br>보관함에 있는 이 QR의 결과는 그대로 남아요.`, { okButton: '삭제', cancelButton: '취소' });
+            if (!ok) return;
+            deleteQr(set, qr);
+            sheet.remove(); renderDrawer(); renderFavStrip();
+            toastr.success(`'${esc(qr.label)}'을(를) 삭제했어요.`);
+        }
         if (act === 'hideset') {
             const sample = esc(set.qrList.slice(0, 8).map(q => q.label).join(' '));
             const ok = await ctx().Popup.show.confirm(`'${esc(set.name)}' 세트를 통째로 숨길까요?`, `이 세트 안의 QR ${set.qrList.length}개가 책장에서 안 보여요: ${sample}${set.qrList.length > 8 ? ' …' : ''}<br>다른 세트의 QR은 그대로 보여요. 원래 QR도 지워지지 않아요.`);
@@ -1889,6 +1898,19 @@ function openDetail(item) {
             save(); renderDrawer(); toastr.success('저장했어요.');
         }
     });
+}
+
+/** Delete the QR itself, and what the shelf remembers about it (a later QR must not inherit it). */
+function deleteQr(set, qr) {
+    if (!set.qrList.includes(qr)) return; // already gone (deleted in the built-in editor meanwhile)
+    const key = keyOf(set, qr);
+    qr.delete(); // also saves the set
+    const s = S();
+    delete s.meta[key];
+    delete s.qrOverride[key];
+    for (const k of ['favorites', 'recent', 'hiddenQrs']) s[k] = (s[k] ?? []).filter(x => x !== key);
+    for (const [k, list] of Object.entries(s.cardOrder ?? {})) s.cardOrder[k] = list.filter(x => x !== key);
+    save();
 }
 
 // ---------- add QRs from the shelf ----------
@@ -2070,7 +2092,7 @@ async function importSets(files, cat) {
     if (!count) return;
     renderFavStrip();
     if (firstKey) showInShelf(firstKey); else renderDrawer();
-    toastr.success(`세트 ${jobs.length}개, QR ${count}개를 넣었어요.${cat ? '' : ' ✨ 한방 정리를 누르면 이름과 설명이 붙어요.'}`);
+    toastr.success(`세트 ${jobs.length}개, QR ${count}개를 넣었어요. ✨ 한방 정리를 누르면 이름과 설명이 붙어요.`);
 }
 
 function openSubmenu(item) {
@@ -3326,11 +3348,15 @@ function openArchive(openRun = null) {
 }
 
 // ---------- AI organizing ----------
+/** Put in a category by hand (making or importing it there) but still without a name: only the name and description are missing. */
+const catOnly = m => !!m?.manual && !m.name && !m.desc;
+/** New labels for a QR; the category the user picked for it stays. */
+const withPickedCat = (old, labels) => (catOnly(old) ? { ...labels, cat: old.cat || labels.cat, manual: true } : labels);
 function needsOrganize(i) {
     if (!String(i.qr.message ?? '').trim()) return false;
     const m = i.meta;
     if (!m) return true;
-    if (m.manual) return false;
+    if (m.manual) return catOnly(m);
     if (m.hash !== qrHash(i.qr)) return true;
     if (i.section === 'general' && !categories().some(c => c.label === m.cat)) return true;
     return false;
@@ -3497,14 +3523,14 @@ async function organize(force, onlyCat = null) {
         // QRs with the same label and text need only one answer; a copy of an organized QR takes over its labels
         const todo = collect().filter(i => {
             if (onlyCat) return i.section === 'general' && i.meta?.cat === onlyCat && !i.meta?.manual;
-            return force ? (String(i.qr.message ?? '').trim() && !i.meta?.manual) : needsOrganize(i);
+            return force ? (String(i.qr.message ?? '').trim() && (!i.meta?.manual || catOnly(i.meta))) : needsOrganize(i);
         });
         if (onlyCat && !todo.length) { toastr.info(`'${onlyCat}'에 다시 정리할 QR이 없어요.`); return; }
         const same = new Map(); // text hash -> QRs waiting for that answer
         const known = new Map(force || onlyCat ? [] : Object.values(s.meta).filter(m => m?.hash && m.name && cats.some(x => x.label === m.cat)).map(m => [m.hash, m]));
         for (const it of todo) {
             const h = qrHash(it.qr);
-            if (known.has(h)) { const { name, desc, cat, result } = known.get(h); s.meta[it.key] = { name, desc, cat, result: result ?? '', hash: h }; continue; }
+            if (known.has(h)) { const { name, desc, cat, result } = known.get(h); s.meta[it.key] = withPickedCat(s.meta[it.key], { name, desc, cat, result: result ?? '', hash: h }); continue; }
             if (!same.has(h)) same.set(h, []);
             same.get(h).push(it);
         }
@@ -3543,7 +3569,7 @@ async function organize(force, onlyCat = null) {
                     if (!it) continue;
                     const cat = cats.find(c => c.label === r.cat)?.label ?? cats.find(c => String(r.cat ?? '').includes(c.label) || c.label.includes(String(r.cat ?? '').trim()))?.label ?? '';
                     const h = qrHash(it.qr);
-                    for (const twin of same.get(h)) s.meta[twin.key] = { name: String(r.name ?? '').slice(0, 30), desc: String(r.desc ?? '').slice(0, 120), cat, result: r.result === 'story' ? 'story' : (r.result === 'aside' ? 'aside' : ''), hash: h };
+                    for (const twin of same.get(h)) s.meta[twin.key] = withPickedCat(s.meta[twin.key], { name: String(r.name ?? '').slice(0, 30), desc: String(r.desc ?? '').slice(0, 120), cat, result: r.result === 'story' ? 'story' : (r.result === 'aside' ? 'aside' : ''), hash: h });
                 }
             } catch (e) { failed++; firstError ||= String(e?.message ?? e).slice(0, 160); console.error(LOG, e); }
             save();

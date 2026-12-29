@@ -733,3 +733,7 @@ body.qrs-swipe .qrs-grab + .qrs-top { padding-top: 2px; }
 /* layers over other text: never see-through, whatever the theme's panel color is (--qrs-solid is set when they open) */
 #qrs_root .qrs-sheet-inner { background: var(--qrs-solid, var(--qrs-bg)); backdrop-filter: none; }
 .qrs-ghost { background: var(--qrs-solid, var(--qrs-bg)); }
+#qrs_root .qrs-btn-danger { color: #e5534b; }
+/* small text on a highlighted button: themes give <small> their own dark color, which vanishes on the accent color */
+#qrs_root#qrs_root .qrs-target-item.on small,
+#qrs_archive#qrs_archive .qrs-av-chips button.on small { color: inherit !important; opacity: 0.85; }
