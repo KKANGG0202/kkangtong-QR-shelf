@@ -38,6 +38,9 @@ const DEFAULTS = {
     qrLang: '',                // language for QR results ('' = leave it to the model, 'custom' = qrLangCustom)
     qrLangCustom: '',
     archiveSystem: false,      // also archive /sys messages
+    archiveSort: 'new',        // 'new' | 'old' | 'name'
+    archiveFolders: [],        // [{ id, name }], shared by every chat; an entry keeps the folder's id
+    archiveCounts: {},         // card avatar -> how many archived results were found last time
     excludePending: true,      // keep pending QR results out of the next prompt
     sendMode: false,           // rewrite "/gen ... | /sendas" into "/send ... | /trigger"
     showHidden: false,
@@ -206,15 +209,40 @@ function categories() {
     catCache = { text, list: parseCategories(text) };
     return catCache.list;
 }
+/** One category per line ("label : hint"). A "# name" line puts the lines below it in a group; a bare "#" ends the group. */
 function parseCategories(text) {
-    return text
-        .split('\n').map(l => l.trim()).filter(Boolean)
-        .map(line => {
-            const i = line.indexOf(':');
-            const label = (i >= 0 ? line.slice(0, i) : line).trim();
-            const hint = i >= 0 ? line.slice(i + 1).trim() : '';
-            return { label, hint };
-        }).filter(c => c.label);
+    let group = '';
+    const out = [];
+    for (const line of text.split('\n').map(l => l.trim())) {
+        if (!line) continue;
+        if (line[0] === '#') { group = line.replace(/^#+/, '').trim(); continue; }
+        const i = line.indexOf(':');
+        const label = (i < 0 ? line : line.slice(0, i)).trim();
+        if (label) out.push({ label, hint: i < 0 ? '' : line.slice(i + 1).trim(), group });
+    }
+    return out;
+}
+/** Tabs of the first row: each group once, and every category that is in no group. */
+function categoryTabs() {
+    const tabs = new Map();
+    for (const c of categories()) {
+        const id = c.group ? `grp:${c.group}` : `cat:${c.label}`;
+        if (!tabs.has(id)) tabs.set(id, { id, label: c.group ? `📂 ${c.group}` : c.label });
+    }
+    return [...tabs.values()];
+}
+/** Name of the group a tab belongs to ('' for tabs outside any group). */
+function tabGroup(id) {
+    if (id?.startsWith('grp:')) return id.slice(4);
+    return id?.startsWith('cat:') ? (categories().find(c => c.label === id.slice(4))?.group ?? '') : '';
+}
+/** <option>s of all categories, with groups shown as headings. */
+function categoryOptions(selected = null) {
+    const opt = c => `<option value="${esc(c.label)}" ${c.label === selected ? 'selected' : ''}>${esc(c.label)}</option>`;
+    const cats = categories();
+    const groups = [...new Set(cats.map(c => c.group).filter(Boolean))];
+    return cats.filter(c => !c.group).map(opt).join('')
+        + groups.map(g => `<optgroup label="${esc(g)}">${cats.filter(c => c.group === g).map(opt).join('')}</optgroup>`).join('');
 }
 
 // ---------- Quick Reply data ----------
@@ -265,6 +293,62 @@ function linkInfo() {
         (owners[n] ??= new Set()).add(charNameByAvatar(info.owner));
     }
     return { current, owners };
+}
+
+/**
+ * A renamed set keeps its QRs (same id, same text) but every key starts with the set name, so its labels,
+ * favorites and order would be lost. Move the entries of a set that no longer exists to the set
+ * that now holds the same QRs. Runs only when the list of set names changed.
+ */
+let knownSetNames = null;
+function relinkRenamedSets() {
+    const sets = allSets();
+    const names = sets.map(x => x.name).sort().join('\n');
+    if (!sets.length || names === knownSetNames) return;
+    knownSetNames = names;
+    const s = S();
+    const exists = new Set(sets.map(x => x.name));
+    const gone = new Map(); // missing set name -> [[qr id, saved hash]]
+    for (const [key, m] of Object.entries(s.meta)) {
+        const cut = key.lastIndexOf('::');
+        const name = key.slice(0, cut);
+        if (cut < 0 || exists.has(name) || !m?.hash) continue;
+        if (!gone.has(name)) gone.set(name, []);
+        gone.get(name).push([key.slice(cut + 2), m.hash]);
+    }
+    if (!gone.size) return;
+    const fresh = sets.filter(set => set.qrList.length && !set.qrList.some(qr => s.meta[keyOf(set, qr)]));
+    const keyMap = new Map(), nameMap = new Map();
+    for (const [oldName, list] of gone) {
+        let best = null, bestHits = 0;
+        for (const set of fresh) {
+            const byId = new Map(set.qrList.map(qr => [String(qr.id), qr]));
+            const hits = list.filter(([id, h]) => byId.has(id) && qrHash(byId.get(id)) === h).length;
+            if (hits > bestHits) { best = set; bestHits = hits; }
+        }
+        if (!best || bestHits * 2 < list.length) continue;
+        fresh.splice(fresh.indexOf(best), 1);
+        nameMap.set(oldName, best.name);
+        for (const qr of best.qrList) keyMap.set(`${oldName}::${qr.id}`, keyOf(best, qr));
+    }
+    if (!nameMap.size) return;
+    const moveProps = (obj, map) => {
+        for (const [a, b] of map) if (obj?.[a] !== undefined) { obj[b] ??= obj[a]; delete obj[a]; }
+    };
+    const moveList = (list, map) => [...new Set((list ?? []).map(x => map.get(x) ?? x))];
+    moveProps(s.meta, keyMap);
+    moveProps(s.qrOverride, keyMap);
+    moveProps(s.setInfo, nameMap);
+    for (const k of ['favorites', 'recent', 'hiddenQrs']) s[k] = moveList(s[k], keyMap);
+    s.hiddenSets = moveList(s.hiddenSets, nameMap);
+    // card order is stored per "tab|group title", and the title can be the set name
+    s.cardOrder = Object.fromEntries(Object.entries(s.cardOrder ?? {}).map(([k, v]) => {
+        const cut = k.lastIndexOf('|');
+        const title = k.slice(cut + 1);
+        return [`${k.slice(0, cut + 1)}${nameMap.get(title) ?? title}`, moveList(v, keyMap)];
+    }));
+    drawerDirty = true;
+    save();
 }
 
 /** Flat list of every QR with its section. */
@@ -514,7 +598,7 @@ async function archivePending(onlyRun = null) {
         const msgs = keep.map(i => structuredClone(c.chat[i]));
         const q = c.chat[idxs[0]].extra.qrShelf;
         msgs.forEach(m => { m.extra.qrShelf.state = 'archived'; });
-        if (msgs.length) store.push({ run, ts: q.ts ?? Date.now(), key: q.key, label: q.label, name: q.name, set: q.set, msgs });
+        if (msgs.length) store.push({ run, ts: q.ts ?? Date.now(), key: q.key, label: q.label, name: q.name, set: q.set, after: storyBefore(idxs[0]), msgs });
         all.push(...idxs);
     }
     await cutIndices(all);
@@ -526,7 +610,7 @@ async function archivePending(onlyRun = null) {
 
 /**
  * Hide/unhide a message from the prompt and from memory extensions.
- * is_system: ST, Memoria and most summarizers skip it. _userHidden: Scenario-Summarizer skips it.
+ * is_system: ST and most memory/summary extensions skip it. _userHidden: some summarizers look at this one.
  * _qrsHidden remembers that we did the hiding, so unhiding never touches the user's own hides.
  */
 function setHidden(i, on) {
@@ -539,7 +623,7 @@ function applyHiddenFlags(m, on) {
     if (on) {
         if (!m.is_system) { m.is_system = true; m._qrsHidden = true; }
         m._userHidden = true;
-        // '코끼리를 생각하지마' reads this marker as "QR side activity, leave it out of memory"
+        // some memory extensions read this marker as "QR side activity, leave it out of memory"
         m.extra ??= {};
         if (!m.extra.lm_qr) { m.extra.lm_qr = 'aside'; m._qrsLmQr = true; }
     } else {
@@ -574,24 +658,85 @@ function findItemAnySection(key) {
     return qr ? { set, qr, key, meta: S().meta[key] ?? null, section: 'general' } : null;
 }
 
-async function restoreEntry(entry) {
-    if (isGenerating() || busy) { toastr.info('생성이 끝난 뒤에 해주세요.'); return; }
-    const c = ctx();
-    for (const m of entry.msgs) {
-        const msg = structuredClone(m);
-        msg.extra.qrShelf = { ...msg.extra.qrShelf, state: 'kept' };
-        applyHiddenFlags(msg, false);
-        c.chat.push(msg);
-        c.addOneMessage(msg);
+// ---------- where an archived result came from ----------
+/** Enough to recognise a message again after others were added or removed (its text may be edited meanwhile). */
+const messageMark = m => (m?.send_date ? `${m.send_date}|${m.is_user ? 1 : 0}|${m.name ?? ''}` : null);
+/** Mark of the last story message before index i. Shelf results and the indices in `skip` can move, so they don't count. */
+function storyBefore(i, skip = []) {
+    const chat = ctx().chat;
+    for (let k = i - 1; k >= 0; k--) {
+        if (!skip.includes(k) && !chat[k]?.extra?.qrShelf && messageMark(chat[k])) return messageMark(chat[k]);
     }
-    const store = c.chatMetadata.qrShelfArchive ?? [];
-    const i = store.indexOf(entry);
-    if (i >= 0) store.splice(i, 1);
-    await c.saveChat();
-    await c.saveMetadata();
-    decorateChat();
-    renderArchiveBadge();
-    toastr.success('채팅으로 꺼냈어요.');
+    return null;
+}
+/** Index to insert the entry at: { at, sure }, or null when the place can't be worked out. */
+function originalPlace(entry) {
+    const c = ctx();
+    let k = -1, sure = false;
+    if (entry.after) {
+        k = c.chat.findLastIndex(m => messageMark(m) === entry.after);
+        sure = k >= 0;
+    }
+    if (k < 0) {
+        // saved before the place was remembered, or that message is gone: go by the time it was written
+        const time = d => { const m = d ? c.timestampToMoment(d) : null; return m?.isValid?.() ? m.valueOf() : NaN; };
+        const t = time(entry.msgs?.[0]?.send_date);
+        if (Number.isNaN(t)) return null;
+        k = c.chat.findLastIndex(m => time(m?.send_date) <= t);
+        if (k < 0) return null;
+    }
+    // results already put back at this spot stay in the order they were made
+    while (c.chat[k + 1]?.extra?.qrShelf && (c.chat[k + 1].extra.qrShelf.ts ?? 0) <= (entry.ts ?? 0)) k++;
+    return { at: k + 1, sure };
+}
+
+let restoring = false;
+/** place: 'end' or 'origin'. Returns 'end' | 'origin' when done, or null. */
+async function restoreEntry(entry, place = 'end') {
+    if (isGenerating() || busy || restoring) { toastr.info('생성이 끝난 뒤에 해주세요.'); return null; }
+    const c = ctx();
+    const size = c.chat.length;
+    let at = size;
+    if (place === 'origin') {
+        const spot = originalPlace(entry);
+        if (!spot) { toastr.warning('원래 자리를 알 수 없어요. 맨 끝에 넣기를 써주세요.'); return null; }
+        at = spot.at;
+        if (at < size) {
+            const ok = await c.Popup.show.confirm(`#${at - 1} 메시지 바로 뒤에 넣을까요?`,
+                `${spot.sure ? '이 QR을 썼던 자리예요.' : '자리 기록이 없어서 만든 시간으로 찾은 자리예요. 조금 다를 수 있어요.'} 그 뒤 메시지 ${size - at}개는 번호가 ${entry.msgs.length}씩 밀려요.`);
+            if (!ok) return null;
+            if (ctx().chat !== c.chat || c.chat.length !== size || isGenerating() || busy) { toastr.info('그사이 채팅이 바뀌었어요. 다시 눌러주세요.'); return null; }
+        }
+    }
+    restoring = true;
+    try {
+        const msgs = entry.msgs.map(m => {
+            const msg = structuredClone(m);
+            msg.extra = { ...msg.extra, qrShelf: { ...msg.extra?.qrShelf, ts: msg.extra?.qrShelf?.ts ?? entry.ts, state: 'kept' } };
+            applyHiddenFlags(msg, false);
+            return msg;
+        });
+        const store = c.chatMetadata.qrShelfArchive ?? [];
+        const i = store.indexOf(entry);
+        if (i >= 0) store.splice(i, 1);
+        if (at < size) {
+            c.chat.splice(at, 0, ...msgs);
+            await c.saveChat();             // also writes the archive, which lives in the same file
+            await c.reloadCurrentChat();    // message numbers changed: draw the chat again
+            if (messageMark(ctx().chat[at]) !== messageMark(msgs[0])) { toastr.error('채팅에 넣지 못했어요. 보관함에 그대로 있는지 확인해 주세요.'); return null; }
+            await ctx().executeSlashCommandsWithOptions(`/chat-jump ${at}`, { handleParserErrors: true });
+        } else {
+            for (const msg of msgs) { c.chat.push(msg); c.addOneMessage(msg); }
+            await c.saveChat();
+            await c.saveMetadata();
+            decorateChat();
+        }
+        renderArchiveBadge();
+        toastr.success(at < size ? `#${at} 자리에 넣었어요.` : '채팅 맨 끝에 넣었어요.');
+        return at < size ? 'origin' : 'end';
+    } finally {
+        restoring = false;
+    }
 }
 
 // Removes pending QR results from the prompt so the next turn starts fresh.
@@ -706,7 +851,7 @@ function buildRoot() {
         const d = document.getElementById('qrs_drawer');
         if (!d || d.classList.contains('qrs-hidden')) return;
         if (e.target.closest('#qrs_root, #qrs_icon, .popup, #qrs_archive, .qrs-modal')) return;
-        // Themes such as Blue Lemonade redraw <select> lists as their own popup outside the shelf.
+        // Some themes redraw <select> lists as their own popup outside the shelf.
         // Tapping an option there must not close the shelf, or the choice is lost with the sheet.
         if (d.querySelector('.qrs-sheet')) return;                       // a settings/detail sheet is open
         if (d.contains(document.activeElement) && document.activeElement !== d) return; // a field inside is in use
@@ -790,6 +935,7 @@ function openDrawer() {
     const d = document.getElementById('qrs_drawer');
     clearTimeout(drawerParkTimer);
     d.classList.remove('qrs-parked');
+    relinkRenamedSets();
     // reuse the cards from last time when nothing changed: rebuilding hundreds of cards is
     // the slow part of opening on phones
     if (drawerDirty || !d.firstElementChild || drawerSig !== shelfSignature()) renderDrawer(true);
@@ -817,7 +963,7 @@ let drawerParkTimer = null, drawerDirty = true, drawerSig = '';
 function shelfSignature() {
     const c = ctx();
     const s = S();
-    const parts = [c.getCurrentChatId?.() ?? '', c.characterId ?? '', c.groupId ?? '', getTarget(), (s.recent ?? []).join(','), s.favorites.join(','), s.categoriesText ?? '', s.charWord, s.userWord];
+    const parts = [c.getCurrentChatId?.() ?? '', c.characterId ?? '', c.groupId ?? '', getTarget(), currentTab === 'recent' ? (s.recent ?? []).join(',') : !!s.recent?.length, s.favorites.join(','), s.categoriesText ?? '', s.charWord, s.userWord];
     for (const set of allSets()) {
         parts.push(set.name);
         for (const qr of set.qrList) parts.push(`${qr.id}:${qr.label}:${qr.isHidden ? 1 : 0}:${qr.message?.length ?? 0}`);
@@ -848,7 +994,7 @@ function tabsFor(items) {
     if (s.favorites.length) tabs.push({ id: 'fav', label: '⭐ 즐겨찾기' });
     if (s.recent?.length) tabs.push({ id: 'recent', label: '🕘 최근' });
     if (items.some(i => i.section === 'current')) tabs.push({ id: 'current', label: '🤖 이 봇' });
-    for (const c of categories()) tabs.push({ id: `cat:${c.label}`, label: c.label });
+    tabs.push(...categoryTabs());
     const catLabels = new Set(categories().map(c => c.label));
     if (items.some(i => i.section === 'general' && !(i.meta && catLabels.has(i.meta.cat)))) tabs.push({ id: 'uncat', label: '❔ 미분류' });
     if (items.some(i => i.section === 'world')) tabs.push({ id: 'world', label: '🌍 세계관' });
@@ -870,7 +1016,7 @@ function allTabDefs() {
         { id: 'fav', label: '⭐ 즐겨찾기' },
         { id: 'recent', label: '🕘 최근' },
         { id: 'current', label: '🤖 이 봇' },
-        ...categories().map(c => ({ id: `cat:${c.label}`, label: c.label })),
+        ...categoryTabs(),
         { id: 'uncat', label: '❔ 미분류' },
         { id: 'world', label: '🌍 세계관' },
         { id: 'all', label: '📚 전체' },
@@ -912,13 +1058,55 @@ function openTabOrderSheet() {
     });
 }
 
+const cardTitle = i => (i.meta?.name ? displayText(i.meta.name) : (i.qr.title || ''));
+/** 1 = in the name, 2 = in the description, set or category, 3 = only in the command text, 0 = no match */
+function searchRank(i, q) {
+    // lowercase copies are made once per item, not on every keystroke
+    const low = (...v) => v.map(x => String(x ?? '').toLowerCase()).join('\n');
+    if ((i._sName ??= low(i.qr.label, cardTitle(i), i.meta?.name)).includes(q)) return 1;
+    if ((i._sInfo ??= low(displayText(i.meta?.desc), i.meta?.desc, i.qr.title, i.set.name, i.meta?.cat)).includes(q)) return 2;
+    return (i._sBody ??= low(i.qr.message)).includes(q) ? 3 : 0;
+}
+/** Escaped text with every match of q (lowercase) highlighted. */
+function marked(text, q) {
+    const t = String(text ?? '');
+    const low = t.toLowerCase();
+    if (!q || low.length !== t.length) return esc(t);
+    let out = '', from = 0;
+    for (let at = low.indexOf(q); at >= 0; at = low.indexOf(q, from)) {
+        out += `${esc(t.slice(from, at))}<mark>${esc(t.slice(at, at + q.length))}</mark>`;
+        from = at + q.length;
+    }
+    return out + esc(t.slice(from));
+}
+/** The part of a long text around the first match. */
+function markedPart(text, q) {
+    const t = String(text ?? '').replace(/\s+/g, ' ').trim();
+    const at = t.toLowerCase().indexOf(q);
+    const a = Math.max(0, at - 24), b = Math.min(t.length, Math.max(at, 0) + q.length + 60);
+    return `${a > 0 ? '…' : ''}${marked(t.slice(a, b), q)}${b < t.length ? '…' : ''}`;
+}
+/** Search result line: where the match is when the name doesn't show it. */
+function hitHtml(i, q) {
+    const rank = searchRank(i, q);
+    if (rank === 1) return '';
+    if (rank === 3) return `<div class="qrs-card-hit">${markedPart(i.qr.message, q)}</div>`;
+    const parts = [displayText(i.meta?.desc), i.qr.title, `📁 ${i.set.name}`, i.meta?.cat];
+    const hit = parts.find(x => String(x ?? '').toLowerCase().includes(q));
+    return hit ? `<div class="qrs-card-hit">${markedPart(hit, q)}</div>` : '';
+}
+
 function filterItems(items, tab) {
     const s = S();
     const q = searchText.trim().toLowerCase();
     if (q) {
-        // the searchable text is built once per item, not on every keystroke
-        return items.filter(i => (i._hay ??= [i.qr.label, i.qr.title, i.meta?.name, i.meta?.desc, displayText(i.meta?.name), displayText(i.meta?.desc), i.set.name, i.meta?.cat]
-            .map(v => String(v ?? '').toLowerCase()).join('\n')).includes(q));
+        // names first, then description/set/category, then the command text
+        const ranks = new Map();
+        for (const i of items) {
+            const r = searchRank(i, q);
+            if (r) ranks.set(i, r);
+        }
+        return [...ranks.keys()].sort((a, b) => ranks.get(a) - ranks.get(b));
     }
     const catLabels = new Set(categories().map(c => c.label));
     const byKey = () => new Map(items.map(i => [i.key, i]));
@@ -929,6 +1117,10 @@ function filterItems(items, tab) {
         case tab === 'world': return items.filter(i => i.section === 'world');
         case tab === 'uncat': return items.filter(i => i.section === 'general' && !(i.meta && catLabels.has(i.meta.cat)));
         case tab === 'all': return items;
+        case tab?.startsWith('grp:'): {
+            const inGroup = new Set(categories().filter(c => c.group === tab.slice(4)).map(c => c.label));
+            return items.filter(i => i.section === 'general' && inGroup.has(i.meta?.cat));
+        }
         case tab?.startsWith('cat:'): return items.filter(i => i.section === 'general' && i.meta?.cat === tab.slice(4));
         default: return items;
     }
@@ -936,7 +1128,8 @@ function filterItems(items, tab) {
 
 function groupKey(i, tab) {
     if (tab === 'world') return `🌍 ${i.worldName}`;
-    if (tab === 'all' || tab === 'current' || searchText) return i.set.name;
+    if (tab?.startsWith('grp:')) return i.meta?.cat;
+    if (tab === 'all' || tab === 'current') return i.set.name;
     return null;
 }
 
@@ -950,23 +1143,31 @@ function renderDrawer(force = false) {
     const s = S();
     const items = collect();
     const tabs = tabsFor(items);
-    if (!currentTab || !tabs.some(t => t.id === currentTab)) {
-        currentTab = tabs.some(t => t.id === s.lastTab) ? s.lastTab : (tabs.find(t => t.id === 'current') ?? tabs[0]).id;
+    const canShow = id => tabs.some(t => t.id === id || (tabGroup(id) && t.id === `grp:${tabGroup(id)}`));
+    if (!currentTab || !canShow(currentTab)) {
+        currentTab = canShow(s.lastTab) ? s.lastTab : (tabs.find(t => t.id === 'current') ?? tabs[0]).id;
     }
+    const group = tabGroup(currentTab);
+    const subTabs = !group ? [] : [{ id: `grp:${group}`, label: '모두' },
+        ...categories().filter(c => c.group === group).map(c => ({ id: `cat:${c.label}`, label: c.label }))];
+    const topTab = group ? `grp:${group}` : currentTab;
+    const tabHtml = (t, on) => `<button class="qrs-tab ${on && !searchText ? 'on' : ''}" data-tab="${esc(t.id)}">${esc(t.label)}</button>`;
     const unorganized = items.filter(i => needsOrganize(i)).length;
 
     d.innerHTML = `
       <div class="qrs-grab" title="아래로 쓸어내려 닫기"><span></span></div>
       <div class="qrs-top">
         <div class="qrs-search"><i class="fa-solid fa-magnifying-glass"></i>
-          <input type="search" placeholder="QR 검색 (이름·설명·세트)" value="${esc(searchText)}"></div>
+          <input type="search" placeholder="QR 검색 (이름·설명·내용)" value="${esc(searchText)}"></div>
         <button class="qrs-icon-btn qrs-target ${getTarget() ? 'on' : ''}" title="QR 대상: ${esc(getTarget() || cardName() || '봇카드')} (눌러서 바꾸기)">🎭${getTarget() ? '<span class="qrs-dot"></span>' : ''}</button>
         <button class="qrs-icon-btn qrs-sendmode ${s.sendMode ? 'on' : ''}" title="${s.sendMode ? 'send 모드: /send + /trigger로 실행 중 (눌러서 gen으로)' : 'gen 모드: 원래대로 실행 중 (눌러서 send로)'}">${s.sendMode ? '📨' : '⚡'}</button>
+        <button class="qrs-icon-btn" data-act="add" title="QR 만들기 · 파일 넣기"><i class="fa-solid fa-plus"></i></button>
         <button class="qrs-icon-btn" data-act="archive" title="보관함">📦</button>
         <button class="qrs-icon-btn" data-act="settings" title="정리 · 설정">⚙️</button>
       </div>
       ${unorganized ? `<div class="qrs-banner"><span>아직 정리 안 된 QR <b>${unorganized}</b>개</span><button class="qrs-mini qrs-mini-main" data-act="organize">✨ 한방 정리</button></div>` : ''}
-      <div class="qrs-tabs">${tabs.map(t => `<button class="qrs-tab ${t.id === currentTab && !searchText ? 'on' : ''}" data-tab="${esc(t.id)}">${esc(t.label)}</button>`).join('')}<button class="qrs-tab qrs-tab-edit" data-act="taborder" title="탭 순서 바꾸기">↕️</button></div>
+      <div class="qrs-tabs">${tabs.map(t => tabHtml(t, t.id === topTab)).join('')}<button class="qrs-tab qrs-tab-edit" data-act="taborder" title="탭 순서 바꾸기">↕️</button></div>
+      ${subTabs.length ? `<div class="qrs-tabs qrs-subtabs">${subTabs.map(t => tabHtml(t, t.id === currentTab)).join('')}</div>` : ''}
       <div class="qrs-list"></div>`;
 
     const grab = d.querySelector('.qrs-grab');
@@ -979,18 +1180,30 @@ function renderDrawer(force = false) {
         clearTimeout(searchTimer);
         searchTimer = setTimeout(() => {
             searchText = input.value; renderList(d, items);
-            d.querySelectorAll('.qrs-tab').forEach(b => b.classList.toggle('on', !searchText && b.dataset.tab === currentTab));
+            d.querySelectorAll('.qrs-tab').forEach(b => b.classList.toggle('on', !searchText && (b.dataset.tab === currentTab || (!b.closest('.qrs-subtabs') && b.dataset.tab === topTab))));
         }, 120);
     });
     d.querySelector('.qrs-sendmode').addEventListener('click', () => { s.sendMode = !s.sendMode; save(); renderDrawer(); toastr.info(s.sendMode ? 'send 모드: /gen QR을 /send + /trigger로 보내요.' : 'gen 모드: 원래대로 실행해요.'); });
     d.querySelector('.qrs-target').addEventListener('click', openTargetSheet);
-    d.querySelector('[data-act="archive"]').addEventListener('click', openArchive);
+    d.querySelector('[data-act="add"]').addEventListener('click', openAddSheet);
+    d.querySelector('[data-act="archive"]').addEventListener('click', () => openArchive());
     d.querySelector('[data-act="settings"]').addEventListener('click', openSettingsSheet);
     d.querySelector('[data-act="organize"]')?.addEventListener('click', () => organize(false));
     d.querySelector('[data-act="taborder"]').addEventListener('click', openTabOrderSheet);
     d.querySelectorAll('.qrs-tab[data-tab]').forEach(b => b.addEventListener('click', () => {
+        const hadRow = !!group;
         currentTab = b.dataset.tab; s.lastTab = currentTab; save();
+        clearTimeout(searchTimer);
         searchText = ''; input.value = '';
+        if (hadRow || tabGroup(currentTab)) {
+            // the second row changes with the group: redraw, but keep the tab row where it was scrolled
+            const left = d.querySelector('.qrs-tabs')?.scrollLeft ?? 0;
+            renderDrawer();
+            const row = d.querySelector('.qrs-tabs');
+            if (row) row.scrollLeft = left;
+            return;
+        }
+        drawerSig = shelfSignature();
         d.querySelectorAll('.qrs-tab[data-tab]').forEach(x => x.classList.toggle('on', x === b));
         renderList(d, items);
     }));
@@ -1022,38 +1235,40 @@ function setShelfHeight(v) {
     applyCardSize();
 }
 
-function cardHtml(i, favs = new Set(S().favorites)) {
+function cardHtml(i, favs = new Set(S().favorites), q = '') {
     const fav = favs.has(i.key);
-    const name = i.meta?.name ? displayText(i.meta.name) : (i.qr.title || '');
+    const name = cardTitle(i);
     const desc = i.meta?.desc ? displayText(i.meta.desc) : '';
     return `<div class="qrs-card ${i.qr.isHidden ? 'qrs-dim' : ''} ${fav ? 'is-fav' : ''}" data-key="${esc(i.key)}" title="${esc(desc || i.qr.title || '')}">
         ${fav ? '<span class="qrs-fav-dot">★</span>' : ''}
-        <div class="qrs-card-label">${esc(i.qr.label || '(이름 없음)')}</div>
-        ${name ? `<div class="qrs-card-name">${esc(name)}</div>` : ''}
-        ${desc ? `<div class="qrs-card-desc">${esc(desc)}</div>` : ''}
+        <div class="qrs-card-label">${marked(i.qr.label || '(이름 없음)', q)}</div>
+        ${name ? `<div class="qrs-card-name">${marked(name, q)}</div>` : ''}
+        ${q ? hitHtml(i, q) : desc ? `<div class="qrs-card-desc">${esc(desc)}</div>` : ''}
       </div>`;
 }
 
 function renderList(d, items) {
     const list = d.querySelector('.qrs-list');
     const shown = filterItems(items, currentTab);
+    const q = searchText.trim().toLowerCase();
+    list.classList.toggle('qrs-hits', !!q);
     if (!shown.length) {
-        list.innerHTML = `<div class="qrs-empty">${searchText ? '검색 결과가 없어요.' : '여기는 아직 비어 있어요.'}</div>`;
+        list.innerHTML = `<div class="qrs-empty">${q ? '검색 결과가 없어요.' : '여기는 아직 비어 있어요.'}</div>`;
         return;
     }
     const groups = new Map();
     for (const i of shown) {
-        const g = groupKey(i, currentTab) ?? '';
+        const g = q ? (searchRank(i, q) < 3 ? '이름·설명에서 찾음' : 'QR 내용에서 찾음') : (groupKey(i, currentTab) ?? '');
         if (!groups.has(g)) groups.set(g, []);
         groups.get(g).push(i);
     }
-    const canSort = !searchText && currentTab !== 'recent'; // the recent tab is always newest-first
+    const canSort = !q && currentTab !== 'recent'; // the recent tab is always newest-first
     const favs = new Set(S().favorites);
     list.innerHTML = [...groups].map(([g, arr]) => {
         const orderKey = `${currentTab}|${g}`;
         const sorted = canSort && currentTab !== 'fav' ? sortCards(arr, orderKey) : arr;
         return `${g ? `<div class="qrs-group-title">${esc(g)} <span>${sorted.length}</span></div>` : ''}
-        <div class="qrs-grid" data-order-key="${esc(orderKey)}">${sorted.map(i => cardHtml(i, favs)).join('')}</div>`;
+        <div class="qrs-grid" data-order-key="${esc(orderKey)}">${sorted.map(i => cardHtml(i, favs, q)).join('')}</div>`;
     }).join('');
     // Cards get their touch handlers the first time they are touched instead of all at once:
     // a capture listener on the list runs before the card's own listeners, so the handlers
@@ -1268,7 +1483,7 @@ function renderFavStrip() {
 function renderArchiveBadge() {
     // the count is shown inside the archive window (no badge on the 📦 button)
     const n = document.querySelector('#qrs_archive .qrs-arch-count');
-    if (n) n.textContent = `이 채팅 · ${(ctx().chatMetadata?.qrShelfArchive ?? []).length}개`;
+    if (n && !n.dataset.other) n.textContent = `${(ctx().chatMetadata?.qrShelfArchive ?? []).length}개`;
 }
 
 // ---------- sheets ----------
@@ -1292,7 +1507,6 @@ function openDetail(item) {
     const fav = s.favorites.includes(key);
     const info = s.setInfo[set.name] ?? {};
     const curAv = currentAvatar();
-    const cats = categories();
     const sheet = openSheet(`
       <div class="qrs-detail-head">
         <div class="qrs-detail-emoji">${esc(qr.label || '?')}</div>
@@ -1314,7 +1528,7 @@ function openDetail(item) {
         <label>설명 <input class="qrs-in" data-f="desc" value="${esc(meta.desc ?? '')}"></label>
         <label>카테고리 <select class="qrs-in" data-f="cat">
           <option value="">❔ 미분류</option>
-          ${cats.map(c => `<option ${c.label === meta.cat ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}
+          ${categoryOptions(meta.cat)}
         </select></label>
         <label>결과 처리 <select class="qrs-in" data-f="archive">
           <option value="auto">자동 (${autoAside(item) ? '보관함으로' : '채팅에 남김'}${meta.result ? ' · AI 판단' : ''})</option>
@@ -1373,6 +1587,179 @@ function openDetail(item) {
     });
 }
 
+// ---------- add QRs from the shelf ----------
+const emptyDraft = () => ({ label: '', message: '', set: null, newSet: '', cat: null });
+let draft = emptyDraft(); // survives closing the sheet, so a half-written QR isn't lost
+const badName = v => !v || /["\\/:*?<>|]/.test(v) || /^\.+$/.test(v);
+/** The server names files after the set without . or space at the end; two sets must not share one file. */
+const fileKey = v => String(v).trim().replace(/[\\/:*?"<>|]/g, '').replace(/[. ]+$/, '').toLowerCase();
+const sameFileSet = name => allSets().find(x => x.name === name) ?? allSets().find(x => fileKey(x.name) === fileKey(name)) ?? null;
+function freeName(name) {
+    let n = 2;
+    while (sameFileSet(`${name} (${n})`)) n++;
+    return `${name} (${n})`;
+}
+
+function openAddSheet() {
+    const hidden = new Set(S().hiddenSets ?? []);
+    const names = allSets().map(x => x.name).filter(n => !hidden.has(n));
+    if (draft.set === null || (draft.set && !names.includes(draft.set))) draft.set = names[0] ?? '';
+    const cat = draft.cat ?? (currentTab?.startsWith('cat:') ? currentTab.slice(4) : '');
+    const sheet = openSheet(`
+      <div class="qrs-detail-name">➕ QR 넣기</div>
+      <label>카테고리 <small>(새로 만드는 QR과 파일로 넣는 QR 모두)</small> <select class="qrs-in" data-n="cat">
+        <option value="">안 정함 (나중에 AI 정리)</option>${categoryOptions(cat)}</select></label>
+      <div class="qrs-section">
+        <div class="qrs-section-title">📥 파일로 넣기</div>
+        <div class="qrs-help">받은 QR 세트 파일(.json)을 넣어요. 여러 개를 한꺼번에 골라도 돼요.</div>
+        <div class="qrs-actions"><button class="qrs-btn qrs-btn-main" data-act="file">파일 고르기</button></div>
+      </div>
+      <div class="qrs-section">
+        <div class="qrs-section-title">✏️ 새로 만들기</div>
+        <label>버튼 이름 <input class="qrs-in" data-n="label" value="${esc(draft.label)}" placeholder="예: 💌 편지 쓰기"></label>
+        <label>내용 <textarea class="qrs-in" data-n="message" rows="6" placeholder="보낼 글이나 /명령어">${esc(draft.message)}</textarea></label>
+        <label>넣을 세트 <select class="qrs-in" data-n="set">
+          ${names.map(n => `<option value="${esc(n)}" ${n === draft.set ? 'selected' : ''}>${esc(n)}</option>`).join('')}
+          <option value="" ${draft.set ? '' : 'selected'}>＋ 새 세트 만들기</option></select></label>
+        <label data-newset class="${draft.set ? 'qrs-hidden' : ''}">새 세트 이름 <input class="qrs-in" data-n="newSet" value="${esc(draft.newSet)}"></label>
+        <div class="qrs-actions"><button class="qrs-btn qrs-btn-main" data-act="create">만들기</button></div>
+      </div>`);
+    const remember = e => {
+        const k = e.target.dataset?.n;
+        if (!k) return;
+        draft[k] = e.target.value;
+        if (k === 'set') sheet.querySelector('[data-newset]').classList.toggle('qrs-hidden', !!draft.set);
+    };
+    sheet.addEventListener('input', remember);
+    sheet.addEventListener('change', remember);
+    const chosenCat = () => sheet.querySelector('[data-n="cat"]').value;
+    sheet.querySelector('[data-act="create"]').addEventListener('click', e => once(e.currentTarget, () => createQr(chosenCat())));
+    sheet.querySelector('[data-act="file"]').addEventListener('click', () => {
+        const input = document.createElement('input');
+        Object.assign(input, { type: 'file', accept: '.json,application/json', multiple: true });
+        const target = chosenCat();
+        input.addEventListener('change', () => importSets([...input.files], target));
+        input.click();
+    });
+}
+/** Ignore more taps on a button until its work is done. */
+async function once(button, work) {
+    if (button.disabled) return;
+    button.disabled = true;
+    try { await work(); } catch (e) { console.error(LOG, e); toastr.error(`QR을 넣지 못했어요: ${esc(e?.message ?? e)}`); } finally { button.disabled = false; }
+}
+
+/** File the QRs under a category the user picked. Counts as a manual choice, so organizing leaves it alone. */
+function putInCategory(set, qrs, cat) {
+    if (!cat) return;
+    const s = S();
+    for (const qr of qrs) {
+        const key = keyOf(set, qr);
+        s.meta[key] = { ...(s.meta[key] ?? { name: '', desc: '' }), cat, hash: qrHash(qr), manual: true };
+    }
+    save();
+}
+/** Open the tab a QR landed in and point at its card. */
+function showInShelf(key) {
+    searchText = '';
+    const item = collect().find(i => i.key === key);
+    if (item) {
+        const known = categories().some(c => c.label === item.meta?.cat);
+        currentTab = item.section !== 'general' ? item.section : known ? `cat:${item.meta.cat}` : 'uncat';
+        S().lastTab = currentTab;
+    }
+    renderDrawer();
+    const card = [...document.querySelectorAll('#qrs_drawer .qrs-card')].find(n => n.dataset.key === key);
+    card?.scrollIntoView({ block: 'center' });
+    card?.classList.add('qrs-new');
+    setTimeout(() => card?.classList.remove('qrs-new'), 2500);
+}
+
+async function createQr(cat) {
+    const label = draft.label.trim();
+    if (!label) { toastr.info('버튼 이름을 써주세요.'); return; }
+    if (!draft.message.trim()) { toastr.info('내용을 써주세요.'); return; }
+    let name = draft.set;
+    if (!name) {
+        name = draft.newSet.trim();
+        if (badName(name)) { toastr.info('새 세트 이름을 써주세요. \\ / : * ? " < > | 는 못 써요.'); return; }
+        if (sameFileSet(name)) { toastr.info('같은 이름의 세트가 이미 있어요. 목록에서 골라주세요.'); return; }
+        await api.createSet(name);
+    }
+    const qr = api.createQuickReply(name, label, { message: draft.message });
+    const set = api.getSetByName(name);
+    putInCategory(set, [qr], cat);
+    draft = { ...emptyDraft(), set: name };
+    showInShelf(keyOf(set, qr));
+    toastr.success(`'${esc(label)}'을(를) 만들었어요.`);
+}
+
+/** Replace what a set holds. A QR that stays (same text, or else same label) keeps its id, so its favorites and labels stay too. */
+async function fillSet(set, data) {
+    const old = [...set.qrList];
+    const take = test => { const i = old.findIndex(test); return i < 0 ? null : old.splice(i, 1)[0]; };
+    const kept = data.qrList.map(q => take(o => o.label === q.label && o.message === q.message));
+    data.qrList.forEach((q, i) => { kept[i] ??= take(o => o.label === q.label); });
+    for (const k of ['disableSend', 'placeBeforeInput', 'injectInput', 'color', 'onlyBorderColor']) if (data[k] !== undefined) set[k] = data[k];
+    set.idIndex = Math.max(Number(set.idIndex) || 0, ...set.qrList.map(q => Number(q.id) || 0));
+    set.settingsDom?.remove();
+    set.settingsDom = null;
+    set.qrList = [];
+    data.qrList.forEach((q, i) => {
+        const { id: _id, ...props } = structuredClone(q);
+        const added = set.addQuickReply(props);
+        if (kept[i]) added.id = kept[i].id;
+    });
+    set.updateColor?.();
+    await set.save();
+}
+
+async function importSets(files, cat) {
+    if (!files.length) return;
+    const c = ctx();
+    const jobs = [];
+    const bad = [];
+    for (const file of files) {
+        let data = null;
+        try { data = JSON.parse(await file.text()); } catch { /* reported below */ }
+        const valid = typeof data?.name === 'string' && data.name.trim() && Array.isArray(data.qrList)
+            && data.qrList.every(q => q && typeof q === 'object' && !Array.isArray(q));
+        if (!valid) { bad.push(file.name); continue; }
+        for (const q of data.qrList) { q.label = String(q.label ?? ''); q.message = String(q.message ?? ''); }
+        let name = data.name;
+        const same = sameFileSet(name);
+        if (same) {
+            const has = new Set(data.qrList.map(q => q.label));
+            const lost = same.qrList.filter(q => !has.has(q.label)).length;
+            const answer = await c.Popup.show.confirm(`'${esc(same.name)}' 세트가 이미 있어요`,
+                `<b>덮어쓰기</b>: 파일의 QR ${data.qrList.length}개로 바뀌어요. ${lost ? `파일에 없는 QR ${lost}개는 지워져요. ` : ''}지금 세트는 백업 파일로 먼저 내려받아요.<br><b>따로 넣기</b>: '${esc(freeName(name))}' 이름으로 새로 넣어요.`,
+                { okButton: '덮어쓰기', cancelButton: '넣지 않기', customButtons: [{ text: '따로 넣기', result: 2, classes: ['qrs-popup-keep'] }] });
+            if (answer === 2) name = freeName(name);
+            else if (Number(answer) === 1) { jobs.push({ data, set: same, over: true }); continue; }
+            else continue;
+        }
+        // create every set first: menus inside a file can point at a set from another file
+        jobs.push({ data, set: await api.createSet(name) });
+    }
+    let count = 0, firstKey = null;
+    for (const { data, set, over } of jobs) {
+        try {
+            if (over) saveFile(`QR세트백업_${safeFileName(set.name)}.json`, JSON.stringify(set, null, 4), 'application/json');
+            await fillSet(set, data);
+            putInCategory(set, over ? set.qrList.filter(q => !S().meta[keyOf(set, q)]) : set.qrList, cat);
+            count += set.qrList.length;
+            const first = set.qrList.find(q => !q.isHidden);
+            if (first) firstKey ??= keyOf(set, first);
+        } catch (e) { console.error(LOG, 'import', e); bad.push(data.name); }
+    }
+    if (jobs.length) api.settingsUi?.rerender?.();
+    if (bad.length) toastr.error(`QR 세트로 읽지 못했어요: ${bad.map(esc).join(', ')}`, '', { timeOut: 8000 });
+    if (!count) return;
+    renderFavStrip();
+    if (firstKey) showInShelf(firstKey); else renderDrawer();
+    toastr.success(`세트 ${jobs.length}개, QR ${count}개를 넣었어요.${cat ? '' : ' ✨ 한방 정리를 누르면 이름과 설명이 붙어요.'}`);
+}
+
 function openSubmenu(item) {
     const subs = [];
     for (const link of item.qr.contextList ?? []) {
@@ -1385,7 +1772,7 @@ function openSubmenu(item) {
         }
     }
     const sheet = openSheet(`<div class="qrs-detail-name">${esc(item.qr.label)} 하위 메뉴</div>
-        <div class="qrs-grid">${subs.map(cardHtml).join('')}</div>`);
+        <div class="qrs-grid">${subs.map(i => cardHtml(i)).join('')}</div>`);
     const byKey = new Map(subs.map(i => [i.key, i]));
     sheet.querySelectorAll('.qrs-card').forEach(card => {
         const it = byKey.get(card.dataset.key);
@@ -1417,14 +1804,14 @@ function openSettingsSheet() {
           <button class="qrs-btn" data-act="org-all">전부 다시 정리</button>
         </div>
         <label>한 카테고리만 다시 정리 <small>(새 카테고리를 만들었을 때 거기로 옮길 것만 다시 나눠요)</small>
-          <select class="qrs-in" data-recat>${categories().map(c => `<option>${esc(c.label)}</option>`).join('')}</select></label>
+          <select class="qrs-in" data-recat>${categoryOptions()}</select></label>
         <div class="qrs-actions">
           <button class="qrs-btn" data-act="org-cat">이 카테고리 다시 정리</button>
         </div>
       </div>
       <div class="qrs-section">
         <div class="qrs-section-title">🗂️ 내 카테고리</div>
-        <div class="qrs-help">한 줄에 하나씩 써요. <code>이름 : 이런 QR이 들어가요</code> 처럼 콜론 뒤에 설명을 붙이면 AI가 더 잘 나눠요. 바꾼 뒤 <b>새 QR만 정리</b>를 누르면 안 맞는 것만 다시 나눠요.</div>
+        <div class="qrs-help">한 줄에 하나씩 써요. <code>이름 : 이런 QR이 들어가요</code> 처럼 콜론 뒤에 설명을 붙이면 AI가 더 잘 나눠요. 바꾼 뒤 <b>새 QR만 정리</b>를 누르면 안 맞는 것만 다시 나눠요.<br>📂 탭이 너무 많으면 <code># 묶음 이름</code>을 한 줄 쓰고 그 아래에 카테고리를 적어요. 큰 탭 하나로 묶이고, 누르면 아래에 작은 탭이 나와요. <code>#</code>만 쓴 줄 아래부터는 다시 묶지 않아요.</div>
         <textarea class="qrs-in qrs-cats" rows="6">${esc(s.categoriesText)}</textarea>
         <div class="qrs-actions"><button class="qrs-btn" data-act="cats-save">카테고리 저장</button><button class="qrs-btn" data-act="cats-reset">기본값으로</button></div>
       </div>
@@ -1452,7 +1839,7 @@ function openSettingsSheet() {
         <div class="qrs-section-title">🧺 보관함</div>
         <label class="qrs-check"><input type="checkbox" data-k="autoArchive" ${s.autoArchive ? 'checked' : ''}> 책장에서 돌린 QR 결과는 다음 메시지 보낼 때 보관함으로</label>
         <label class="qrs-check"><input type="checkbox" data-k="excludePending" ${s.excludePending ? 'checked' : ''}> 치우기 전에도 다음 답변에는 QR 결과 안 읽히게</label>
-        <label class="qrs-check"><input type="checkbox" data-k="hideFromMemory" ${s.hideFromMemory ? 'checked' : ''}> QR 결과가 나오자마자 기억·요약 확장(Memoria, 시나리오 자동요약 등)에서 숨기기</label>
+        <label class="qrs-check"><input type="checkbox" data-k="hideFromMemory" ${s.hideFromMemory ? 'checked' : ''}> QR 결과가 나오자마자 기억·요약 확장에서 숨기기</label>
         <label class="qrs-check"><input type="checkbox" data-k="archiveSystem" ${s.archiveSystem ? 'checked' : ''}> 시스템 메시지(/sys 메뉴)도 보관함으로</label>
       </div>
       <div class="qrs-section">
@@ -1520,6 +1907,7 @@ function openSettingsSheet() {
         s[k] = inp.type === 'checkbox' ? inp.checked : (['favRows', 'batchSize', 'concurrency'].includes(k) ? Number(inp.value) : inp.value);
         save(); dtNames = null; applyLayout();
         if (['charWord', 'userWord', 'showHidden'].includes(k)) {
+            drawerDirty = true; // rebuild tabs and cards on the next open too
             const d = document.getElementById('qrs_drawer');
             if (d?.querySelector('.qrs-list')) renderList(d, collect()); // refresh the cards behind the sheet
         }
@@ -1705,7 +2093,7 @@ function openTraceCleaner(includeHidden = false) {
         <div class="qrs-modal-head"><b>🧹 예전 QR 흔적 정리</b> <small>${traces.length}개 찾음</small><button class="qrs-sheet-close" title="닫기">✕</button></div>
         <div class="qrs-arch-list">
           <div class="qrs-help">책장을 쓰기 전에 돌린 QR 지시문·결과로 보이는 메시지를 찾았어요. <b>미리 체크된 건 없어요.</b> 꼭 내용을 펼쳐 보고 QR이 맞는 것만 골라주세요. 체크한 메시지는 <b>보관함으로 옮겨지고 채팅에서 빠져요.</b>
-          그러면 Memoria는 그 턴에서 뽑은 기억을 스스로 지우고, 시나리오 자동요약도 그 메시지의 요약을 지워요. 보관함에서 언제든 다시 꺼낼 수 있어요.</div>
+          그러면 채팅에서 빠진 메시지를 알아채는 기억·요약 확장은 그 부분의 기억과 요약도 지워요. 보관함에서 언제든 다시 꺼낼 수 있어요.</div>
           <label class="qrs-trace"><input type="checkbox" data-act="hidden" ${includeHidden ? 'checked' : ''}><span>👁 내가 숨긴 메시지도 목록에 보여주기</span></label>
           ${traces.some(t => !t.weak) ? '<label class="qrs-trace qrs-trace-all"><input type="checkbox" data-act="all"><span><b>전체 선택</b> <small>(QR 흔적이 보이는 것)</small></span></label>' : ''}
           <div class="qrs-trace-list">${traces.length ? traces.map((t, k) => {
@@ -1716,7 +2104,7 @@ function openTraceCleaner(includeHidden = false) {
               <span><b>#${t.i}</b> ${esc(m.name)} <small>· ${esc(t.reason)}</small><br><span class="qrs-trace-text">${esc(String(m.mes ?? '').replace(/\s+/g, ' ').slice(0, 120))}</span></span></label>`;
         }).join('') : '<div class="qrs-empty">찾은 흔적이 없어요 👍</div>'}</div>
           ${traces.length ? '<div class="qrs-actions"><button class="qrs-btn qrs-btn-main" data-act="go">체크한 것 보관함으로</button></div>' : ''}
-          <div class="qrs-help">⚠️ 시나리오 자동요약의 <b>묶음 요약(#10-20 같은 것)</b>이나 인계 요약에 이미 섞여 들어간 내용은 자동으로 안 빠져요. 그 구간은 시나리오 자동요약 창에서 다시 요약해 주세요.</div>
+          <div class="qrs-help">⚠️ 여러 메시지를 묶은 요약(#10-20 같은 것)에 이미 섞여 들어간 내용은 자동으로 안 빠져요. 그 구간은 쓰고 있는 요약 확장에서 다시 요약해 주세요.</div>
         </div></div></div>`);
     document.body.append(modal);
     modal.querySelector('.qrs-sheet-close').addEventListener('click', () => modal.remove());
@@ -1757,7 +2145,7 @@ function openTraceCleaner(includeHidden = false) {
                 msg.extra.qrShelf = { state: 'archived', run, label: '🧹', name, set: '' };
                 return msg;
             });
-            store.push({ run, ts: Date.now(), key: null, label: '🧹', name, set: '', msgs });
+            store.push({ run, ts: Date.now(), key: null, label: '🧹', name, set: '', after: storyBefore(g[0], picked), msgs });
         }
         await c.saveMetadata();
         await cutIndices(picked);
@@ -1788,7 +2176,7 @@ async function archiveMessage(i) {
     const runIdx = q?.run ? c.chat.map((x, k) => (x?.extra?.qrShelf?.run === q.run ? k : -1)).filter(k => k >= 0) : [];
     const ok = await c.Popup.show.confirm(
         runIdx.length > 1 ? `이 QR 결과(메시지 ${runIdx.length}개)를 보관함으로 옮길까요?` : '이 메시지를 보관함으로 옮길까요?',
-        '채팅에서는 빠지고, 보관함에서 다시 꺼낼 수 있어요. 꺼내면 채팅 맨 끝에 붙어요.');
+        '채팅에서는 빠지고, 보관함에서 원래 자리나 맨 끝에 다시 넣을 수 있어요.');
     if (!ok) return;
     let run;
     if (runIdx.length) {
@@ -1927,9 +2315,9 @@ async function applyImport(data) {
 
 // ---------- archive viewer ----------
 /**
- * Where a message's translation lives. Translators (Chat Translation, LLM Translator, Blue Lemonade's
- * translator...) keep it in extra.display_text; while "show original" is on, LLM Translator and
- * Blue Lemonade move it to extra.original_translation_backup and put the original in display_text.
+ * Where a message's translation lives. Translators keep it in
+ * extra.display_text; while "show original" is on, some of them
+ * move it to extra.original_translation_backup and put the original in display_text.
  */
 function trField(m) {
     const ex = m?.extra;
@@ -1939,8 +2327,8 @@ function trField(m) {
     if (ok(ex.display_text) && ex.display_text !== m.mes) return 'display_text';
     return null;
 }
-// Blue Lemonade/LLM Translator can show the translation folded together with the original
-// (<details class="llm-translator-details">...). Blue Lemonade exports a helper that keeps only the
+// Some translators can show the translation folded together with the original
+// (<details class="llm-translator-details">...). One theme exports a helper that keeps only the
 // translation; use it when that extension is installed, otherwise leave the text as it is.
 let translationOnlyFn = null;
 function loadTranslationOnly() {
@@ -1957,7 +2345,7 @@ function shownText(m) {
     return f ? onlyTranslation(m.extra[f]) : (m?.mes ?? '');
 }
 /** One archived message: shown like in the chat, with original/translation switch and editing. */
-function archMsgNode(m, en) {
+function archMsgNode(m, readOnly = false) {
     const c = ctx();
     const trKey = trField(m);
     const hasTr = !!trKey;
@@ -1965,7 +2353,7 @@ function archMsgNode(m, en) {
     const node = el(`<div class="qrs-arch-msg ${m.is_user ? 'is-user' : ''}">
         <div class="qrs-arch-name"><span>${esc(m.name)}</span><span class="qrs-arch-tools">
           ${hasTr ? '<button class="qrs-mini" data-act="lang">원문 보기</button>' : ''}
-          <button class="qrs-mini" data-act="edit">✏️ 고치기</button></span></div>
+          ${readOnly ? '' : '<button class="qrs-mini" data-act="edit"><i class="fa-solid fa-pen"></i> 고치기</button>'}</span></div>
         <div class="mes_text"></div></div>`);
     const textBox = node.querySelector('.mes_text');
     const get = () => (field === 'display' ? m.extra[trKey] : m.mes) ?? '';
@@ -1976,7 +2364,7 @@ function archMsgNode(m, en) {
         e.currentTarget.textContent = field === 'display' ? '원문 보기' : '번역 보기';
         show();
     });
-    node.querySelector('[data-act="edit"]').addEventListener('click', () => {
+    node.querySelector('[data-act="edit"]')?.addEventListener('click', () => {
         if (node.querySelector('.qrs-arch-edit')) return;
         const ed = el(`<div class="qrs-arch-edit">
             <textarea class="qrs-in" rows="8"></textarea>
@@ -2041,6 +2429,7 @@ async function downloadArchive(entries, kind) {
         const data = {
             type: 'qr-shelf-archive', version: 1, exportedAt: new Date().toISOString(),
             character: cardName(), chat: ctx().getCurrentChatId?.() ?? '',
+            folders: folders().filter(f => entries.some(en => en.folder === f.id)),
             entries,
         };
         saveFile(`${base}.json`, JSON.stringify(data, null, 1), 'application/json');
@@ -2065,7 +2454,14 @@ function importArchive(store, onDone) {
         const c = ctx();
         const ok = await c.Popup.show.confirm(`${add.length}개를 이 채팅 보관함에 넣을까요?`, skipped ? `이미 있는 ${skipped}개는 건너뛰어요.` : '');
         if (!ok) return;
+        // folders from another device: use the one with the same name here, or add it
+        const folderIds = new Map();
+        for (const f of Array.isArray(data.folders) ? data.folders : []) {
+            if (!f?.id || !f.name || folders().some(x => x.id === f.id)) continue;
+            folderIds.set(f.id, folders().find(x => x.name === f.name)?.id ?? addFolder(String(f.name)));
+        }
         for (const en of add) {
+            if (folderIds.has(en.folder)) en.folder = folderIds.get(en.folder);
             en.run ??= `imp${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
             en.ts ??= Date.now();
             store.push(en);
@@ -2106,9 +2502,75 @@ function addWandItem() {
     menu.append(item);
 }
 
-function openArchive() {
+// ---------- archive folders ----------
+const folders = () => (S().archiveFolders ??= []);
+function addFolder(name) {
+    const id = `f${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    folders().push({ id, name: name.slice(0, 30) });
+    save();
+    return id;
+}
+/** Asks for a folder name; '' when cancelled. */
+async function askFolderName(title, value = '', ownId = null) {
+    const v = await ctx().Popup.show.input(title, '모든 채팅의 보관함에서 같이 쓰는 폴더예요.', value);
+    const name = String(v || '').trim().slice(0, 30);
+    if (name && folders().some(f => f.name === name && f.id !== ownId)) { toastr.info('같은 이름의 폴더가 있어요.'); return ''; }
+    return name;
+}
+
+// ---------- archives of other chats (read only) ----------
+/** Every archived result in a character's chat files: [{ en, chat }]. A branch copies its parent's archive, so repeats are dropped. */
+async function readBotArchive(avatar) {
+    const c = ctx();
+    const res = await fetch('/api/characters/chats', {
+        method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ avatar_url: avatar, metadata: true }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const chats = await res.json();
+    const open = avatar === currentAvatar() ? c.getCurrentChatId() : null;
+    const out = [];
+    const seen = new Set();
+    // the open chat's archive comes from memory: its entries are the ones that can be edited
+    const add = (list, chat) => {
+        for (const en of Array.isArray(list) ? list : []) {
+            if (!en || !Array.isArray(en.msgs) || !en.msgs.length || (en.run && seen.has(en.run))) continue;
+            seen.add(en.run);
+            out.push({ en, chat });
+        }
+    };
+    if (open) add(c.chatMetadata?.qrShelfArchive, null);
+    for (const f of Array.isArray(chats) ? chats : []) {
+        const name = f.file_id ?? String(f.file_name ?? '').replace(/\.jsonl$/, '');
+        if (name !== open) add(f.chat_metadata?.qrShelfArchive, name);
+    }
+    if (S().archiveCounts[avatar] !== out.length) {
+        if (out.length) S().archiveCounts[avatar] = out.length; else delete S().archiveCounts[avatar];
+        save();
+    }
+    return out;
+}
+
+// ---------- archive window ----------
+const ARCH_PAGE = 60;
+const archTitle = en => displayText(en.name) || en.label || 'QR';
+const archTime = en => new Date(en.ts ?? 0).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+/** First words of the result, without code, tags and markdown marks. */
+function archPreview(en) {
+    const m = en.msgs?.find(x => !x.is_user) ?? en.msgs?.[0];
+    return String(shownText(m) ?? '').slice(0, 6000)
+        .replace(/<(style|script|think)\b[\s\S]*?(<\/\1>|$)/gi, ' ').replace(/```[\s\S]*?(```|$)/g, ' ')
+        .replace(/<[^>]*>/g, ' ').replace(/[*_#`~|>]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+}
+/** Automatic group = the QR's category, so there are never more groups than categories, however many QRs were run. */
+function archGroup(en) {
+    if (!en.key) return 'cat:-'; // added by hand or found by the cleaner
+    const cat = S().meta[en.key]?.cat;
+    return cat && categories().some(x => x.label === cat) ? `cat:${cat}` : 'cat:';
+}
+
+/** openRun: show this entry right away (used after switching to the chat it belongs to). */
+function openArchive(openRun = null) {
     document.getElementById('qrs_archive')?.remove();
-    loadTranslationOnly();
     const c = ctx();
     // a real array in the chat's metadata, so entries loaded from a backup are saved with the chat
     const store = c.chatMetadata ? (c.chatMetadata.qrShelfArchive ??= []) : [];
@@ -2120,159 +2582,422 @@ function openArchive() {
         if (t) { en.name = t; renamed++; }
     }
     if (renamed) c.saveMetadata();
+
     const modal = el(`<div id="qrs_archive" class="qrs-modal" data-bl-native-ext-colors><div class="qrs-modal-inner">
-        <div class="qrs-modal-head"><b>📦 QR 보관함</b> <small class="qrs-arch-count">이 채팅 · ${store.length}개</small>
-          <input type="search" class="qrs-in qrs-arch-search" placeholder="이름·내용으로 찾기">
-          <div class="qrs-arch-backup">
-            <button class="qrs-mini" data-act="dl-txt" title="보관함 전체를 읽기용 텍스트로">📄 전체 텍스트로</button>
-            <button class="qrs-mini" data-act="dl-json" title="보관함 전체를 다시 불러올 수 있는 백업 파일로">💾 전체 백업</button>
-            <button class="qrs-mini" data-act="load" title="백업 파일(.json)을 이 채팅 보관함에 넣기">📂 불러오기</button>
-            <button class="qrs-mini" data-act="select" title="여러 개를 골라서 한꺼번에 지우기">☑️ 여러 개 지우기</button>
-          </div>
-          <div class="qrs-arch-selbar qrs-hidden">
-            <span class="qrs-arch-selcount">0개 선택</span>
-            <button class="qrs-mini" data-act="sel-all">보이는 것 전체 선택</button>
-            <button class="qrs-mini qrs-mini-main" data-act="sel-backup-del" title="고른 것을 백업 파일(.json)로 받고 나서 지워요">💾 백업 받고 지우기</button>
-            <button class="qrs-mini" data-act="sel-del">🗑 지우기</button>
-            <button class="qrs-mini" data-act="sel-cancel">취소</button>
-          </div>
-          <button class="qrs-sheet-close" title="닫기">✕</button></div>
-        <div class="qrs-arch-list"></div></div></div>`);
+        <section class="qrs-av" data-view="list">
+          <div class="qrs-av-head"><b>QR 보관함</b><small class="qrs-arch-count"></small>
+            <button class="qrs-av-icon" data-act="menu" title="정렬 · 폴더 · 백업"><i class="fa-solid fa-ellipsis"></i></button>
+            <button class="qrs-av-icon" data-act="close" title="닫기"><i class="fa-solid fa-xmark"></i></button></div>
+          <button class="qrs-av-scope" data-act="scope"><i class="fa-solid fa-comments"></i><span></span><small>다른 채팅 · 봇</small><i class="fa-solid fa-chevron-down"></i></button>
+          <label class="qrs-av-search"><i class="fa-solid fa-magnifying-glass"></i><input type="search" placeholder="이름 · 내용 찾기"></label>
+          <div class="qrs-av-chips"></div>
+          <div class="qrs-av-list"></div>
+          <div class="qrs-av-foot qrs-av-pickbar qrs-hidden"><b></b>
+            <button class="qrs-mini" data-act="pick-all">모두 고르기</button>
+            <button class="qrs-mini" data-act="pick-folder">폴더로</button>
+            <button class="qrs-mini" data-act="pick-save">백업 받기</button>
+            <button class="qrs-mini" data-act="pick-del">지우기</button>
+            <button class="qrs-mini" data-act="pick-end">그만</button></div>
+        </section>
+        <section class="qrs-av qrs-hidden" data-view="read">
+          <div class="qrs-av-head"><button class="qrs-av-icon" data-act="back" title="목록으로"><i class="fa-solid fa-arrow-left"></i></button><b></b>
+            <button class="qrs-av-icon qrs-av-star" data-act="star" title="즐겨찾기"><i class="fa-solid fa-star"></i></button>
+            <button class="qrs-av-icon" data-act="entry-menu" title="더 보기"><i class="fa-solid fa-ellipsis"></i></button>
+            <button class="qrs-av-icon" data-act="close" title="닫기"><i class="fa-solid fa-xmark"></i></button></div>
+          <div class="qrs-av-sub"></div>
+          <div class="qrs-av-body"></div>
+          <div class="qrs-av-nav"><button class="qrs-av-icon" data-act="prev" title="이전"><i class="fa-solid fa-chevron-left"></i></button><span></span>
+            <button class="qrs-av-icon" data-act="next" title="다음"><i class="fa-solid fa-chevron-right"></i></button></div>
+          <div class="qrs-av-foot"></div>
+        </section>
+        <section class="qrs-av qrs-hidden" data-view="scope">
+          <div class="qrs-av-head"><button class="qrs-av-icon" data-act="back" title="목록으로"><i class="fa-solid fa-arrow-left"></i></button><b>어디 보관함을 볼까요?</b>
+            <button class="qrs-av-icon" data-act="close" title="닫기"><i class="fa-solid fa-xmark"></i></button></div>
+          <label class="qrs-av-search"><i class="fa-solid fa-magnifying-glass"></i><input type="search" placeholder="봇 이름 찾기"></label>
+          <div class="qrs-av-list"></div>
+        </section>
+      </div></div>`);
     document.body.append(modal);
-    const list = modal.querySelector('.qrs-arch-list');
-    // "전체" means everything in this chat's archive, newest last (search doesn't narrow it)
-    modal.querySelector('[data-act="dl-txt"]').addEventListener('click', () => downloadArchive([...store], 'txt'));
-    modal.querySelector('[data-act="dl-json"]').addEventListener('click', () => downloadArchive([...store], 'json'));
-    modal.querySelector('[data-act="load"]').addEventListener('click', () => importArchive(store, () => render()));
-    // ---- pick several entries and delete them together ----
-    let selecting = false;
-    const picked = new Set();
-    let shown = [];
-    const selbar = modal.querySelector('.qrs-arch-selbar');
-    const updateSel = () => {
-        for (const en of [...picked]) if (!store.includes(en)) picked.delete(en);
-        modal.querySelector('.qrs-arch-selcount').textContent = `${picked.size}개 선택`;
+    const $1 = q => modal.querySelector(q);
+    const listView = $1('[data-view="list"]'), readView = $1('[data-view="read"]'), scopeView = $1('[data-view="scope"]');
+    const listBox = listView.querySelector('.qrs-av-list'), search = listView.querySelector('input');
+    const scopeBox = scopeView.querySelector('.qrs-av-list'), botSearch = scopeView.querySelector('input');
+
+    let scope = null;            // null = this chat, otherwise a card's avatar (all of its chats)
+    let others = [];             // rows of the chosen bot
+    let status = '';             // '' | 'loading' | 'error'
+    let filter = 'all';          // 'all' | 'fav' | 'folder:<id>' | 'cat:<category>' | 'qr:<key>' (one QR)
+    let rows = [];               // what the list shows now, in order: { en, chat }
+    let limit = ARCH_PAGE;
+    let reading = null;          // the open row
+    let picking = false;
+    const picked = new Set();    // entries
+
+    const here = () => store.map(en => ({ en, chat: null }));
+    const all = () => (scope ? others.filter(r => r.chat !== null || store.includes(r.en)) : here());
+    const query = () => search.value.trim().toLowerCase();
+    const persist = () => c.saveMetadata();
+    const show = view => {
+        closeMenu();
+        for (const v of [listView, readView, scopeView]) v.classList.toggle('qrs-hidden', v !== view);
+        if (view !== readView) reading = null;
     };
-    const setSelecting = on => {
-        selecting = on;
-        picked.clear();
-        selbar.classList.toggle('qrs-hidden', !on);
-        modal.querySelector('.qrs-arch-backup').classList.toggle('qrs-hidden', on);
-        updateSel(); render();
+
+    // ---- small menu under a button ----
+    function closeMenu() { modal.querySelector('.qrs-av-menu')?.remove(); }
+    /** items: [icon, text, run, extra class]; null = a line */
+    function openMenu(button, items) {
+        const again = modal.querySelector('.qrs-av-menu')?._for === button;
+        closeMenu();
+        if (again) return;
+        const menu = el(`<div class="qrs-av-menu">${items.map((it, i) => (it
+            ? `<button data-i="${i}" class="${it[3] ?? ''}"><i class="fa-solid ${it[0]}"></i><span>${esc(it[1])}</span></button>` : '<hr>')).join('')}</div>`);
+        menu._for = button;
+        menu.addEventListener('click', e => {
+            const i = e.target.closest('[data-i]')?.dataset.i;
+            if (i === undefined) return;
+            e.stopPropagation();
+            closeMenu();
+            Promise.resolve(items[i][2]()).catch(err => { console.error(LOG, 'archive', err); toastr.error(`하지 못했어요: ${esc(err?.message ?? err)}`); });
+        });
+        const box = $1('.qrs-modal-inner');
+        box.append(menu);
+        const b = button.getBoundingClientRect(), r = box.getBoundingClientRect();
+        const below = r.bottom - b.bottom, above = b.top - r.top;
+        const up = below < menu.offsetHeight + 12 && above > below;
+        menu.style.maxHeight = `${Math.max(120, (up ? above : below) - 12)}px`;
+        menu.style.top = `${up ? Math.max(6, b.top - r.top - menu.offsetHeight - 4) : b.bottom - r.top + 4}px`;
+        menu.style.left = `${Math.max(8, Math.min(b.right - r.left - menu.offsetWidth, r.width - menu.offsetWidth - 8))}px`;
+    }
+
+    // ---- list ----
+    const groupChips = () => {
+        const n = new Map();
+        for (const { en } of all()) { const id = archGroup(en); n.set(id, (n.get(id) ?? 0) + 1); }
+        const found = [...categories().map(x => [`cat:${x.label}`, x.label]), ['cat:', '❔ 미분류'], ['cat:-', '📥 직접 넣은 것']].filter(([id]) => n.has(id));
+        return found.length > 1 || filter.startsWith('cat:') ? found.map(([id, name]) => [id, '', name, n.get(id)]) : [];
     };
-    const deletePicked = async withBackup => {
-        if (!picked.size) { toastr.info('지울 걸 먼저 골라주세요.'); return; }
-        const list = store.filter(en => picked.has(en)); // keep the stored order in the backup
-        const favs = list.filter(en => en.fav).length;
-        if (withBackup) await downloadArchive(list, 'json');
-        const ok = await c.Popup.show.confirm(`${list.length}개를 보관함에서 지울까요?`,
-            `${favs ? `⭐ 즐겨찾기 ${favs}개도 들어 있어요. ` : ''}${withBackup ? '방금 받은 백업 파일로 다시 불러올 수 있어요.' : '지우면 되돌릴 수 없어요.'}`);
-        if (!ok) return;
-        for (const en of list) { const i = store.indexOf(en); if (i >= 0) store.splice(i, 1); }
-        await c.saveMetadata();
-        toastr.success(`${list.length}개를 지웠어요.`);
-        setSelecting(false);
-    };
-    modal.querySelector('[data-act="select"]').addEventListener('click', () => setSelecting(true));
-    modal.querySelector('[data-act="sel-cancel"]').addEventListener('click', () => setSelecting(false));
-    modal.querySelector('[data-act="sel-all"]').addEventListener('click', () => {
-        const all = shown.length && shown.every(en => picked.has(en));
-        for (const en of shown) { if (all) picked.delete(en); else picked.add(en); }
-        updateSel(); render();
-    });
-    modal.querySelector('[data-act="sel-del"]').addEventListener('click', () => deletePicked(false));
-    modal.querySelector('[data-act="sel-backup-del"]').addEventListener('click', () => deletePicked(true));
-    const render = () => {
-        const q = modal.querySelector('.qrs-arch-search').value.trim().toLowerCase();
-        renderArchiveBadge();
-        // newest first, starred entries on top; a search matches the name or the message text
-        const snips = new Map();
-        const entries = [...store].reverse()
-            .filter(en => {
-                if (!q) return true;
-                if ([en.label, en.name, en.set].some(v => String(v ?? '').toLowerCase().includes(q))) return true;
-                const hit = archiveTextHit(en, q);
-                if (hit) snips.set(en, hit);
-                return !!hit;
-            })
-            .sort((a, b) => (b.fav ? 1 : 0) - (a.fav ? 1 : 0));
-        shown = entries;
-        if (!entries.length) { list.innerHTML = `<div class="qrs-empty">${q ? '찾는 내용이 없어요.' : '보관함이 비어 있어요.'}</div>`; return; }
-        list.innerHTML = '';
-        for (const en of entries) {
-            const date = new Date(en.ts).toLocaleString();
-            const hit = snips.get(en);
-            const snip = hit ? `<span class="qrs-arch-snip">${hit.cut0 ? '…' : ''}${esc(hit.before)}<mark>${esc(hit.match)}</mark>${esc(hit.after)}${hit.cut1 ? '…' : ''}</span>` : '';
-            const node = el(`<details class="qrs-arch-item ${en.fav ? 'is-fav' : ''} ${selecting && picked.has(en) ? 'is-picked' : ''}">
-                <summary>${selecting ? `<input type="checkbox" class="qrs-arch-pick" ${picked.has(en) ? 'checked' : ''}>` : ''}<button class="qrs-arch-star ${en.fav ? 'is-on' : ''}" data-act="star" title="즐겨찾기">⭐</button><span class="qrs-arch-label">${esc(en.label)}</span> ${esc(displayText(en.name) || '')}<small>${esc(date)}</small>${snip}</summary>
-                <div class="qrs-arch-msgs"></div>
-                <div class="qrs-actions">
-                  <button class="qrs-btn qrs-btn-main" data-act="restore">↩ 채팅으로 꺼내기</button>
-                  <button class="qrs-btn" data-act="copy">📋 복사</button>
-                  <button class="qrs-btn" data-act="rename">✏️ 이름</button>
-                  <button class="qrs-btn" data-act="dl">💾 내려받기</button>
-                  <button class="qrs-btn" data-act="del">🗑 지우기</button>
-                </div>
-                <div class="qrs-actions qrs-hidden" data-box="dl">
-                  <button class="qrs-btn" data-act="dl-txt">📄 텍스트(.txt)</button>
-                  <button class="qrs-btn" data-act="dl-json">💾 백업(.json)</button>
-                </div></details>`);
-            if (selecting) {
-                // while picking, a tap on the row ticks it instead of opening it
-                node.querySelector('summary').addEventListener('click', e => {
-                    if (e.target.closest('[data-act="star"]')) return;
-                    e.preventDefault();
-                    if (picked.has(en)) picked.delete(en); else picked.add(en);
-                    node.querySelector('.qrs-arch-pick').checked = picked.has(en);
-                    node.classList.toggle('is-picked', picked.has(en));
-                    updateSel();
-                });
-            }
-            node.querySelector('[data-act="dl"]').addEventListener('click', () => node.querySelector('[data-box="dl"]').classList.toggle('qrs-hidden'));
-            node.querySelector('[data-box="dl"] [data-act="dl-txt"]').addEventListener('click', () => downloadArchive([en], 'txt'));
-            node.querySelector('[data-box="dl"] [data-act="dl-json"]').addEventListener('click', () => downloadArchive([en], 'json'));
-            node.addEventListener('toggle', () => {
-                if (!node.open) return;
-                const box = node.querySelector('.qrs-arch-msgs');
-                if (box.childElementCount) return;
-                for (const m of en.msgs) box.append(archMsgNode(m, en));
-            });
-            node.querySelector('[data-act="star"]').addEventListener('click', async e => {
-                // inside <summary>: don't open/close the entry
-                e.preventDefault();
-                e.stopPropagation();
-                if (en.fav) delete en.fav; else en.fav = true;
-                await c.saveMetadata(); render();
-            });
-            node.querySelector('[data-act="restore"]').addEventListener('click', async () => { await restoreEntry(en); render(); });
-            node.querySelector('[data-act="copy"]').addEventListener('click', async () => {
-                // copy the result text only (skip the instruction message that send mode posts)
-                const msgs = en.msgs.filter(m => !m.is_user);
-                const text = (msgs.length ? msgs : en.msgs).map(m => String(shownText(m)).trim()).join('\n\n');
-                if (await copyText(text)) toastr.success('복사했어요.');
-                else toastr.error('복사가 막혀 있어요. 결과를 길게 눌러 직접 복사해 주세요.');
-            });
-            node.querySelector('[data-act="rename"]').addEventListener('click', async () => {
-                const v = await c.Popup.show.input('보관함 이름 바꾸기', '보관함 목록에 보일 이름이에요.', en.name ?? '');
-                if (v === null || v === undefined || v === false) return;
-                en.name = String(v).trim();
-                await c.saveMetadata(); render();
-            });
-            node.querySelector('[data-act="del"]').addEventListener('click', async () => {
-                const ok = await c.Popup.show.confirm('보관함에서 지울까요?', '지우면 되돌릴 수 없어요.');
-                if (!ok) return;
-                store.splice(store.indexOf(en), 1);
-                await c.saveMetadata(); renderArchiveBadge(); render();
-            });
-            list.append(node);
+    const sameQr = key => all().filter(r => r.en.key === key).length;
+    const inFilter = en => filter === 'all' || (filter === 'fav' ? !!en.fav : filter.startsWith('folder:') ? en.folder === filter.slice(7) : filter.startsWith('qr:') ? en.key === filter.slice(3) : archGroup(en) === filter);
+    function renderChips() {
+        const list = all();
+        const count = f => list.filter(f).length;
+        const chips = [['all', '', '전체', list.length]];
+        if (count(r => r.en.fav) || filter === 'fav') chips.push(['fav', 'fa-star', '즐겨찾기', count(r => r.en.fav)]);
+        for (const f of folders()) chips.push([`folder:${f.id}`, 'fa-folder', f.name, count(r => r.en.folder === f.id)]);
+        // one QR's results: this chip is only there while it is chosen from a result's menu
+        if (filter.startsWith('qr:')) {
+            const key = filter.slice(3);
+            const r = list.find(x => x.en.key === key);
+            if (r) chips.splice(1, 0, [filter, '', archTitle(r.en), sameQr(key)]);
         }
+        chips.push(...groupChips());
+        if (!chips.some(x => x[0] === filter)) filter = 'all';
+        const box = listView.querySelector('.qrs-av-chips');
+        const left = box.scrollLeft;
+        box.innerHTML = chips.length < 2 ? '' : chips.map(([id, icon, name, n]) =>
+            `<button data-filter="${esc(id)}" class="${id === filter ? 'on' : ''}">${icon ? `<i class="fa-solid ${icon}"></i> ` : ''}${esc(name)} <small>${n}</small></button>`).join('');
+        box.scrollLeft = left;
+    }
+    function computeRows() {
+        const q = query();
+        const sort = S().archiveSort;
+        const byName = new Intl.Collator('ko');
+        rows = all().filter(r => {
+            r.hit = null;
+            if (!inFilter(r.en)) return false;
+            if (!q || [r.en.label, archTitle(r.en), r.en.set, r.chat].some(v => String(v ?? '').toLowerCase().includes(q))) return true;
+            r.hit = archiveTextHit(r.en, q);
+            return !!r.hit;
+        }).sort((a, b) => (sort === 'name' ? byName.compare(archTitle(a.en), archTitle(b.en))
+            : sort === 'old' ? (a.en.ts ?? 0) - (b.en.ts ?? 0) : (b.en.ts ?? 0) - (a.en.ts ?? 0)));
+    }
+    /** Where each result was used, looked up once for the whole list. */
+    function places() {
+        const at = new Map();
+        c.chat.forEach((m, i) => { const k = messageMark(m); if (k) at.set(k, i); });
+        return r => (r.chat === null && r.en.after && at.has(r.en.after) ? `#${at.get(r.en.after)} 뒤` : '');
+    }
+    function rowHtml(r, i, placeOf, q) {
+        const { en, hit } = r;
+        const folder = folders().find(f => f.id === en.folder);
+        const text = hit
+            ? `${hit.cut0 ? '…' : ''}${esc(hit.before)}<mark>${esc(hit.match)}</mark>${esc(hit.after)}${hit.cut1 ? '…' : ''}`
+            : esc(archPreview(en));
+        const info = [placeOf(r), archTime(en), folder ? `📁 ${folder.name}` : '', r.chat ?? ''].filter(Boolean).join(' · ');
+        const label = en.label && en.label !== archTitle(en) ? `${esc(en.label)} ` : '';
+        return `<div class="qrs-av-row ${picked.has(en) ? 'is-picked' : ''}" data-row="${i}" role="button" tabindex="0">
+            ${picking ? `<i class="qrs-av-check fa-${picked.has(en) ? 'solid fa-square-check' : 'regular fa-square'}"></i>` : ''}
+            <div class="qrs-av-text"><div class="qrs-av-title">${label}${marked(archTitle(en), q)}</div>
+              <div class="qrs-av-prev">${text}</div><div class="qrs-av-info">${esc(info)}</div></div>
+            ${r.chat === null && !picking ? `<button class="qrs-av-icon qrs-av-star ${en.fav ? 'on' : ''}" data-act="row-star" title="즐겨찾기"><i class="fa-solid fa-star"></i></button>` : ''}</div>`;
+    }
+    function renderList() {
+        if (!modal.isConnected) return;
+        const n = listView.querySelector('.qrs-arch-count');
+        if (scope) n.dataset.other = '1'; else delete n.dataset.other;
+        n.textContent = status ? '' : `${all().length}개`;
+        const bot = scope ? charNameByAvatar(scope) : '';
+        listView.querySelector('.qrs-av-scope span').textContent = scope ? `${bot} · 모든 채팅` : '이 채팅';
+        renderChips();
+        computeRows();
+        const q = query();
+        if (!rows.length) {
+            const text = status === 'loading' ? '불러오는 중…' : status === 'error' ? '보관함을 불러오지 못했어요. 위에서 다시 골라주세요.'
+                : q ? '찾는 내용이 없어요.' : filter !== 'all' ? '여기는 아직 비어 있어요.'
+                    : scope ? '이 봇의 채팅에는 보관한 게 없어요.' : '아직 보관한 게 없어요. 책장에서 QR을 돌리면 다음 메시지를 보낼 때 여기로 모여요.';
+            listBox.innerHTML = `<div class="qrs-empty">${text}</div>`;
+        } else {
+            const placeOf = places();
+            listBox.innerHTML = rows.slice(0, limit).map((r, i) => rowHtml(r, i, placeOf, q)).join('')
+                + (rows.length > limit ? `<button class="qrs-btn qrs-av-more" data-act="more">${rows.length - limit}개 더 보기</button>` : '');
+        }
+        const bar = listView.querySelector('.qrs-av-pickbar');
+        bar.classList.toggle('qrs-hidden', !picking);
+        bar.querySelector('b').textContent = `${picked.size}개`;
+    }
+    const refilter = () => { limit = ARCH_PAGE; listBox.scrollTop = 0; renderList(); };
+
+    // ---- folders ----
+    async function newFolder() {
+        const name = await askFolderName('새 폴더 이름');
+        return name ? addFolder(name) : null;
+    }
+    async function moveTo(entries, id) {
+        for (const en of entries) { if (id) en.folder = id; else delete en.folder; }
+        await persist();
+        toastr.success(id ? `'${esc(folders().find(f => f.id === id)?.name)}' 폴더에 넣었어요.` : '폴더에서 뺐어요.');
+        renderList();
+        if (reading) renderReader(true);
+    }
+    const folderMenu = (button, entries) => openMenu(button, [
+        ...folders().map(f => ['fa-folder', f.name, () => moveTo(entries, f.id)]),
+        ['fa-folder-plus', '새 폴더 만들기', async () => { const id = await newFolder(); if (id) await moveTo(entries, id); }],
+        ...(entries.some(en => en.folder) ? [null, ['fa-folder-minus', '폴더에서 빼기', () => moveTo(entries, null)]] : []),
+    ]);
+
+    // ---- delete ----
+    async function removeEntries(entries) {
+        const favs = entries.filter(en => en.fav).length;
+        const answer = await c.Popup.show.confirm(entries.length === 1 ? `'${esc(archTitle(entries[0]))}'을(를) 지울까요?` : `${entries.length}개를 지울까요?`,
+            `${favs ? `⭐ 즐겨찾기 ${favs}개도 들어 있어요. ` : ''}지우면 되돌릴 수 없어요. 백업 파일을 받아두면 나중에 다시 불러올 수 있어요.`,
+            { okButton: '지우기', cancelButton: '취소', customButtons: [{ text: '백업 받고 지우기', result: 2 }] });
+        if (Number(answer) !== 1 && Number(answer) !== 2) return false;
+        if (Number(answer) === 2) await downloadArchive(entries, 'json');
+        for (const en of entries) { const i = store.indexOf(en); if (i >= 0) store.splice(i, 1); picked.delete(en); }
+        await persist();
+        toastr.success(`${entries.length}개를 지웠어요.`);
+        return true;
+    }
+
+    // ---- reader ----
+    /** The list may have been rebuilt since, so look the entry up rather than the row object. */
+    const rowIndex = () => rows.findIndex(r => r.en === reading.en);
+    function openReader(row) { show(readView); reading = row; renderReader(); }
+    function renderReader(keepScroll = false) {
+        const { en, chat } = reading;
+        const mine = chat === null;
+        const body = readView.querySelector('.qrs-av-body');
+        const top = body.scrollTop;
+        readView.querySelector('.qrs-av-head b').textContent = archTitle(en);
+        const star = readView.querySelector('.qrs-av-star');
+        star.classList.toggle('on', !!en.fav);
+        star.classList.toggle('qrs-hidden', !mine);
+        const folder = folders().find(f => f.id === en.folder);
+        const spot = places()(reading);
+        readView.querySelector('.qrs-av-sub').textContent = [spot && spot.replace(' 뒤', ' 메시지 뒤'), archTime(en), en.set ? `📚 ${en.set}` : '', folder ? `📁 ${folder.name}` : '', chat ?? ''].filter(Boolean).join(' · ');
+        body.innerHTML = '';
+        for (const m of en.msgs) body.append(archMsgNode(m, !mine));
+        const i = rowIndex();
+        readView.querySelector('.qrs-av-nav span').textContent = i < 0 ? '' : `${i + 1} / ${rows.length}`;
+        readView.querySelector('[data-act="prev"]').disabled = i <= 0;
+        readView.querySelector('[data-act="next"]').disabled = i < 0 || i >= rows.length - 1;
+        readView.querySelector('.qrs-av-foot').innerHTML = mine
+            ? `<button class="qrs-btn qrs-btn-main" data-act="put-origin">↩ 쓴 자리에 넣기</button>
+               <button class="qrs-btn" data-act="put-end">⤓ 맨 끝에</button><button class="qrs-btn" data-act="copy">복사</button>`
+            : `<button class="qrs-btn qrs-btn-main" data-act="go-chat">이 채팅 열기</button><button class="qrs-btn" data-act="copy">복사</button>`;
+        body.scrollTop = keepScroll ? top : 0;
+    }
+    const step = d => { const r = rows[rowIndex() + d]; if (r) { reading = r; renderReader(); } };
+    const backToList = () => { show(listView); const top = listBox.scrollTop; renderList(); listBox.scrollTop = top; };
+    const entryMenu = button => {
+        const { en, chat } = reading;
+        openMenu(button, [
+            ...(chat === null ? [
+                ['fa-pen', '이름 바꾸기', async () => {
+                    const v = await c.Popup.show.input('보관함 이름 바꾸기', '보관함 목록에 보일 이름이에요.', en.name ?? '');
+                    if (typeof v !== 'string') return;
+                    en.name = v.trim();
+                    await persist(); renderReader(true);
+                }],
+                ['fa-folder', '폴더로 옮기기', () => folderMenu(button, [en])],
+            ] : []),
+            ...(en.key && sameQr(en.key) > 1 ? [['fa-filter', `이 QR 결과만 보기 (${sameQr(en.key)}개)`, () => { filter = `qr:${en.key}`; search.value = ''; show(listView); refilter(); listView.querySelector('.qrs-av-chips').scrollLeft = 0; }]] : []),
+            ['fa-file-lines', '텍스트로 받기', () => downloadArchive([en], 'txt')],
+            ['fa-floppy-disk', '백업 파일로 받기', () => downloadArchive([en], 'json')],
+            ...(chat === null ? [null, ['fa-trash-can', '지우기', async () => { if (await removeEntries([en])) backToList(); }, 'is-danger']] : []),
+        ]);
     };
+    async function copyEntry(en) {
+        // copy the result text only (skip the instruction message that send mode posts)
+        const msgs = en.msgs.filter(m => !m.is_user);
+        const text = (msgs.length ? msgs : en.msgs).map(m => String(shownText(m)).trim()).join('\n\n');
+        if (await copyText(text)) toastr.success('복사했어요.');
+        else toastr.error('복사가 막혀 있어요. 결과를 길게 눌러 직접 복사해 주세요.');
+    }
+    /** Open the chat an entry belongs to, then show the entry again, now with every button. */
+    async function goToChat(row) {
+        if (isGenerating() || busy) { toastr.info('생성이 끝난 뒤에 해주세요.'); return; }
+        const avatar = scope;
+        const index = c.characters.findIndex(ch => ch.avatar === avatar);
+        if (index < 0) { toastr.warning('봇을 찾지 못했어요.'); return; }
+        if (currentAvatar() !== avatar) await c.selectCharacterById(index);
+        if (currentAvatar() !== avatar) { toastr.warning('봇을 열지 못했어요.'); return; }
+        if (ctx().getCurrentChatId() !== row.chat) await ctx().openCharacterChat(row.chat);
+        if (ctx().getCurrentChatId() !== row.chat) { toastr.warning('채팅을 열지 못했어요.'); return; }
+        openArchive(row.en.run);
+    }
+
+    // ---- choose a bot ----
+    function renderScopes() {
+        const own = currentAvatar();
+        const q = botSearch.value.trim().toLowerCase();
+        const counts = S().archiveCounts;
+        const item = (id, icon, name, note, on) => `<button class="qrs-av-row ${on ? 'on' : ''}" data-scope="${esc(id)}"><i class="fa-solid ${icon}"></i>
+            <div class="qrs-av-text"><div class="qrs-av-title">${marked(name, q)}</div></div>${note ? `<small>${esc(note)}</small>` : ''}</button>`;
+        const bots = c.characters.filter(ch => ch?.avatar && ch.avatar !== own && (!q || String(ch.name).toLowerCase().includes(q)))
+            .map(ch => ({ ch, n: counts[ch.avatar] ?? 0 })).sort((a, b) => b.n - a.n || String(a.ch.name).localeCompare(String(b.ch.name), 'ko'));
+        const shown = bots.slice(0, 100);
+        scopeBox.innerHTML = (q ? '' : item('', 'fa-comment', '이 채팅', `${store.length}개`, !scope)
+                + (own ? item(own, 'fa-comments', `${charNameByAvatar(own)} · 모든 채팅`, counts[own] ? `${counts[own]}개` : '', scope === own) : ''))
+            + (shown.length ? `<div class="qrs-group-title">다른 봇</div>${q ? '' : '<div class="qrs-help">개수가 없는 봇은 아직 안 세어본 거예요. 한 번 열면 개수가 보여요.</div>'}` : '')
+            + shown.map(({ ch, n }) => item(ch.avatar, 'fa-user', ch.name, n ? `${n}개` : '', scope === ch.avatar)).join('')
+            + (bots.length > shown.length ? `<div class="qrs-help">${bots.length - shown.length}명 더 있어요. 이름으로 찾아주세요.</div>` : '')
+            + (q && !shown.length ? '<div class="qrs-empty">찾는 봇이 없어요.</div>' : '');
+    }
+    async function setScope(avatar) {
+        scope = avatar || null;
+        others = []; filter = 'all'; status = scope ? 'loading' : '';
+        picking = false; picked.clear();
+        show(listView);
+        refilter();
+        if (!scope) return;
+        try {
+            const found = await readBotArchive(avatar);
+            if (scope !== avatar) return; // another bot was picked meanwhile
+            others = found; status = '';
+        } catch (e) {
+            if (scope !== avatar) return;
+            console.error(LOG, 'archive list', e);
+            status = 'error';
+        }
+        if (!listView.classList.contains('qrs-hidden')) renderList();
+    }
+
+    const listMenu = button => {
+        const folder = filter.startsWith('folder:') ? folders().find(f => f.id === filter.slice(7)) : null;
+        const sort = (id, name) => [S().archiveSort === id ? 'fa-check' : 'fa-minus', name, () => { S().archiveSort = id; save(); refilter(); }, S().archiveSort === id ? '' : 'is-off'];
+        openMenu(button, [
+            sort('new', '최신순'), sort('old', '오래된순'), sort('name', '이름순'), null,
+            ...(scope ? [] : [['fa-list-check', '여러 개 고르기', () => { picking = true; picked.clear(); renderList(); }]]),
+            ['fa-folder-plus', '새 폴더 만들기', async () => { if (await newFolder()) renderList(); }],
+            ...(folder ? [
+                ['fa-pen', `'${folder.name}' 이름 바꾸기`, async () => { const v = await askFolderName('폴더 이름 바꾸기', folder.name, folder.id); if (v) { folder.name = v; save(); renderList(); } }],
+                ['fa-folder-minus', `'${folder.name}' 폴더 없애기`, async () => {
+                    if (!await c.Popup.show.confirm(`'${esc(folder.name)}' 폴더를 없앨까요?`, '안에 있던 것은 지워지지 않고 폴더에서만 빠져요. 다른 채팅에서도 이 폴더가 사라져요.')) return;
+                    S().archiveFolders = folders().filter(f => f !== folder);
+                    save(); refilter();
+                }],
+            ] : []), null,
+            ['fa-file-lines', '전체를 텍스트로 받기', () => downloadArchive(all().map(r => r.en), 'txt')],
+            ['fa-floppy-disk', '전체 백업 받기', () => downloadArchive(all().map(r => r.en), 'json')],
+            ...(scope ? [] : [['fa-folder-open', '백업 불러오기', () => importArchive(store, renderList)]]),
+        ]);
+    };
+
+    const actions = {
+        close: () => modal.remove(),
+        back: backToList,
+        menu: b => listMenu(b),
+        scope: () => { botSearch.value = ''; show(scopeView); renderScopes(); scopeBox.scrollTop = 0; },
+        more: () => { limit += ARCH_PAGE; const top = listBox.scrollTop; renderList(); listBox.scrollTop = top; },
+        'row-star': async b => {
+            const en = rows[Number(b.closest('[data-row]').dataset.row)].en;
+            if (en.fav) delete en.fav; else en.fav = true;
+            const top = listBox.scrollTop; renderList(); listBox.scrollTop = top;
+            await persist();
+        },
+        star: async () => {
+            const en = reading.en;
+            if (en.fav) delete en.fav; else en.fav = true;
+            readView.querySelector('.qrs-av-star').classList.toggle('on', !!en.fav);
+            await persist();
+        },
+        'entry-menu': b => entryMenu(b),
+        prev: () => step(-1),
+        next: () => step(1),
+        copy: () => copyEntry(reading.en),
+        'go-chat': () => goToChat(reading),
+        'put-end': async () => { if (await restoreEntry(reading.en)) backToList(); },
+        'put-origin': async () => {
+            const done = await restoreEntry(reading.en, 'origin');
+            if (done === 'origin') modal.remove(); // show the chat, already scrolled to the spot
+            else if (done) backToList();
+        },
+        'pick-all': () => { const every = rows.every(r => picked.has(r.en)); for (const r of rows) { if (every) picked.delete(r.en); else picked.add(r.en); } renderList(); },
+        'pick-end': () => { picking = false; picked.clear(); renderList(); },
+        'pick-folder': b => { if (picked.size) folderMenu(b, [...picked]); else toastr.info('먼저 골라주세요.'); },
+        'pick-save': () => downloadArchive(store.filter(en => picked.has(en)), 'json'),
+        'pick-del': async () => {
+            if (!picked.size) { toastr.info('먼저 골라주세요.'); return; }
+            if (await removeEntries(store.filter(en => picked.has(en)))) { picking = false; renderList(); }
+        },
+    };
+    const pressRow = node => {
+        const row = rows[Number(node.dataset.row)];
+        if (!row) return;
+        if (!picking) { openReader(row); return; }
+        if (picked.has(row.en)) picked.delete(row.en); else picked.add(row.en);
+        const top = listBox.scrollTop; renderList(); listBox.scrollTop = top;
+    };
+    modal.addEventListener('click', e => {
+        if (e.target === modal) { modal.remove(); return; }
+        const button = e.target.closest('[data-act]');
+        if (!e.target.closest('.qrs-av-menu') && !(button && modal.querySelector('.qrs-av-menu')?._for === button)) closeMenu();
+        // buttons inside a message (translation switch, editing) have their own handlers
+        if (e.target.closest('.qrs-arch-msg')) return;
+        if (button) {
+            const run = actions[button.dataset.act];
+            if (run && !button.disabled) Promise.resolve(run(button)).catch(err => { console.error(LOG, 'archive', err); toastr.error(`하지 못했어요: ${esc(err?.message ?? err)}`); });
+            return;
+        }
+        const chip = e.target.closest('[data-filter]');
+        if (chip) { filter = chip.dataset.filter; refilter(); return; }
+        const pick = e.target.closest('[data-scope]');
+        if (pick) { setScope(pick.dataset.scope); return; }
+        const row = e.target.closest('[data-row]');
+        if (row) pressRow(row);
+    });
+    modal.addEventListener('keydown', e => {
+        if (e.key === 'Escape') {
+            e.preventDefault(); e.stopPropagation();
+            if (modal.querySelector('.qrs-av-menu')) closeMenu();
+            else if (listView.classList.contains('qrs-hidden')) backToList();
+            else modal.remove();
+        } else if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.qrs-av-row[data-row]')) { e.preventDefault(); pressRow(e.target); }
+    });
     // wait for a short pause in typing: searching message text is heavier than names
     let searchTimer = null;
-    modal.querySelector('.qrs-arch-search').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(render, 180); });
-    modal.querySelector('.qrs-sheet-close').addEventListener('click', () => modal.remove());
-    modal.addEventListener('click', e => { if (e.target === modal) modal.remove(); });
-    render();
+    search.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(refilter, 180); });
+    botSearch.addEventListener('input', renderScopes);
+
+    const own = currentAvatar();
+    if (own && store.length > (S().archiveCounts[own] ?? 0)) { S().archiveCounts[own] = store.length; save(); }
+    renderList();
+    const first = openRun ? rows.find(r => r.en.run === openRun) : null;
+    if (first) openReader(first);
+    // the helper that strips folded originals loads in the background; draw again once it is there
+    if (!translationOnlyFn) loadTranslationOnly().then(() => { if (modal.isConnected && !listView.classList.contains('qrs-hidden')) renderList(); });
 }
 
 // ---------- AI organizing ----------
@@ -2393,6 +3118,7 @@ async function organize(force, onlyCat = null) {
     const cats = categories();
     if (!cats.length) { toastr.warning('카테고리를 하나 이상 써주세요.'); return; }
     organizing = true; stopOrganize = false;
+    relinkRenamedSets();
     closeDrawer();
     let failed = 0;
     let firstError = '';
@@ -2455,6 +3181,7 @@ async function organize(force, onlyCat = null) {
     } finally {
         organizing = false;
         hideProgress();
+        renderDrawer(); // names/categories changed: redraw now, or mark a closed shelf stale
     }
     const left = collect().filter(needsOrganize).length;
     if (stopOrganize) toastr.info(`멈췄어요. 남은 QR ${left}개는 다음에 이어서 정리할 수 있어요.`);
@@ -2483,19 +3210,20 @@ async function init() {
         toastr.warning('QR 책장: 기본 Quick Reply 확장이 꺼져 있으면 동작하지 않아요.');
         return;
     }
+    relinkRenamedSets();
     buildRoot();
     decorateChat();
     addMesButtons();
     addWandItem();
 
     const ev = c.eventTypes;
-    c.eventSource.on(ev.CHAT_CHANGED, () => { currentTab = null; drawerDirty = true; needArchive = false; buildRoot(); applyLayout(); decorateChat(); addMesButtons(); if (!document.getElementById('qrs_drawer')?.classList.contains('qrs-hidden')) renderDrawer(); });
+    c.eventSource.on(ev.CHAT_CHANGED, () => { currentTab = null; drawerDirty = true; needArchive = false; document.getElementById('qrs_archive')?.remove(); buildRoot(); applyLayout(); decorateChat(); addMesButtons(); if (!document.getElementById('qrs_drawer')?.classList.contains('qrs-hidden')) renderDrawer(); });
     for (const e of [ev.CHARACTER_MESSAGE_RENDERED, ev.USER_MESSAGE_RENDERED, ev.MESSAGE_SWIPED, ev.MESSAGE_UPDATED, ev.MESSAGE_DELETED, ev.MORE_MESSAGES_LOADED, ev.MESSAGE_EDITED]) {
         if (e) c.eventSource.on(e, decorateChat);
     }
     if (ev.MORE_MESSAGES_LOADED) c.eventSource.on(ev.MORE_MESSAGES_LOADED, addMesButtons);
     // While a shelf QR runs, hide its output before memory/summary extensions see it.
-    // makeFirst puts our listener ahead of extensions like Memoria that record on MESSAGE_RECEIVED.
+    // makeFirst puts our listener ahead of memory extensions that record on MESSAGE_RECEIVED.
     const first = (e, fn) => (typeof c.eventSource.makeFirst === 'function' ? c.eventSource.makeFirst(e, fn) : c.eventSource.on(e, fn));
     first(ev.MESSAGE_RECEIVED, (id) => {
         if (!busy || !runAside || !S().hideFromMemory) return;
