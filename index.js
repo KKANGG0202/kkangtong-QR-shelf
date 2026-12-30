@@ -1205,9 +1205,24 @@ function openDrawer() {
     document.getElementById('qrs_root')?.classList.add('qrs-open');
     updateChatPad();
 }
+// Cards only move while this is on (it ends with 완료 or when the shelf closes): with dragging always on,
+// a long press for the details or a slow scroll kept reordering cards by accident.
+let sorting = false;
+function setSorting(on) {
+    sorting = on;
+    if (on) searchText = '';
+    const d = document.getElementById('qrs_drawer');
+    const top = d?.querySelector('.qrs-list')?.scrollTop ?? 0, left = d?.querySelector('.qrs-tabs')?.scrollLeft ?? 0;
+    d?.querySelector('.qrs-sheet')?.remove();
+    renderDrawer();
+    const list = d?.querySelector('.qrs-list'), row = d?.querySelector('.qrs-tabs');
+    if (list) list.scrollTop = top;
+    if (row) row.scrollLeft = left;
+}
 function closeDrawer() {
     const d = document.getElementById('qrs_drawer');
     if (!d) return;
+    if (sorting) { sorting = false; drawerDirty = true; }
     d.classList.add('qrs-hidden');
     d.setAttribute('aria-hidden', 'true');
     document.getElementById('qrs_root')?.classList.remove('qrs-open');
@@ -1287,7 +1302,9 @@ function openTabOrderSheet() {
     const s = S();
     const tabs = orderTabs(allTabDefs(), true);
     const sheet = openSheet(`
-      <div class="qrs-detail-name">↕️ 탭 순서</div>
+      <div class="qrs-detail-name">↕️ 순서 바꾸기</div>
+      <div class="qrs-actions"><button class="qrs-btn qrs-btn-main" data-act="sortcards">QR 카드 순서 바꾸기</button></div>
+      <div class="qrs-section-title">탭 순서</div>
       <div class="qrs-help">화살표로 순서를 바꾸고, 눈 버튼으로 안 쓰는 탭을 숨겨요. 비어 있는 탭은 원래 안 보여요.</div>
       <div class="qrs-order-list">${tabs.map((t, i) => {
         const hidden = s.hiddenTabs.includes(t.id) && t.id !== 'all';
@@ -1313,6 +1330,7 @@ function openTabOrderSheet() {
             save(); renderDrawer(); openTabOrderSheet();
         });
     });
+    sheet.querySelector('[data-act="sortcards"]').addEventListener('click', () => setSorting(true));
     sheet.querySelector('[data-act="reset"]').addEventListener('click', () => {
         s.tabOrder = []; s.hiddenTabs = []; save(); renderDrawer(); openTabOrderSheet();
     });
@@ -1426,8 +1444,9 @@ function renderDrawer(force = false) {
         <button class="qrs-icon-btn" data-act="settings" title="정리 · 설정">⚙️</button>
       </div>
       ${unorganized ? `<div class="qrs-banner"><span>아직 정리 안 된 QR <b>${unorganized}</b>개</span><button class="qrs-mini qrs-mini-main" data-act="organize">✨ 한방 정리</button></div>` : ''}
-      <div class="qrs-tabs">${tabs.map(t => tabHtml(t, t.id === topTab)).join('')}<button class="qrs-tab qrs-tab-edit" data-act="taborder" title="탭 순서 바꾸기">↕️</button></div>
+      <div class="qrs-tabs">${tabs.map(t => tabHtml(t, t.id === topTab)).join('')}<button class="qrs-tab qrs-tab-edit" data-act="taborder" title="QR 카드 · 탭 순서 바꾸기">↕️</button></div>
       ${subTabs.length ? `<div class="qrs-tabs qrs-subtabs">${subTabs.map(t => tabHtml(t, t.id === currentTab)).join('')}</div>` : ''}
+      ${sorting ? '<div class="qrs-sortbar"><span></span><button class="qrs-mini qrs-mini-main" data-act="sortdone">완료</button></div>' : ''}
       <div class="qrs-list"></div>`;
 
     const grab = d.querySelector('.qrs-grab');
@@ -1450,6 +1469,7 @@ function renderDrawer(force = false) {
     d.querySelector('[data-act="settings"]').addEventListener('click', openSettingsSheet);
     d.querySelector('[data-act="organize"]')?.addEventListener('click', () => organize(false));
     d.querySelector('[data-act="taborder"]').addEventListener('click', openTabOrderSheet);
+    d.querySelector('[data-act="sortdone"]')?.addEventListener('click', () => setSorting(false));
     d.querySelectorAll('.qrs-tab[data-tab]').forEach(b => b.addEventListener('click', () => {
         const hadRow = !!group;
         currentTab = b.dataset.tab; s.lastTab = currentTab; save();
@@ -1526,6 +1546,10 @@ function renderList(d, items) {
     const shown = filterItems(items, currentTab);
     const q = searchText.trim().toLowerCase();
     list.classList.toggle('qrs-hits', !!q);
+    const canSort = sorting && !q && currentTab !== 'recent'; // the recent tab is always newest-first
+    list.classList.toggle('qrs-sorting', canSort);
+    const sortHint = d.querySelector('.qrs-sortbar span');
+    if (sortHint) sortHint.textContent = canSort ? '↕️ 카드를 끌어서 옮기세요' : q ? '검색 중에는 순서를 못 바꿔요' : '최근 탭은 쓴 순서대로 보여요. 다른 탭을 골라주세요';
     if (!shown.length) {
         list.innerHTML = `<div class="qrs-empty">${q ? '검색 결과가 없어요.' : '여기는 아직 비어 있어요.'}</div>`;
         return;
@@ -1536,11 +1560,11 @@ function renderList(d, items) {
         if (!groups.has(g)) groups.set(g, []);
         groups.get(g).push(i);
     }
-    const canSort = !q && currentTab !== 'recent'; // the recent tab is always newest-first
+    const ordered = !q && currentTab !== 'recent';
     const favs = new Set(S().favorites);
     list.innerHTML = [...groups].map(([g, arr]) => {
         const orderKey = `${currentTab}|${g}`;
-        const sorted = canSort && currentTab !== 'fav' ? sortCards(arr, orderKey) : arr;
+        const sorted = ordered && currentTab !== 'fav' ? sortCards(arr, orderKey) : arr;
         return `${g ? `<div class="qrs-group-title">${esc(g)} <span>${sorted.length}</span></div>` : ''}
         <div class="qrs-grid" data-order-key="${esc(orderKey)}">${sorted.map(i => cardHtml(i, favs, q)).join('')}</div>`;
     }).join('');
@@ -1558,7 +1582,9 @@ function renderList(d, items) {
             if (!item) return;
             card._qrsBound = true;
             const grid = card.parentElement;
-            bindCard(card, () => runQr(item), () => openDetail(item), sortable ? () => saveCardOrder(grid) : null);
+            // while sorting, a tap or a hold must not run the QR or open its details
+            if (sortable) bindCard(card, () => {}, () => {}, () => saveCardOrder(grid));
+            else bindCard(card, () => runQr(item), () => openDetail(item), null);
         };
         for (const t of ['pointerdown', 'click', 'contextmenu']) list.addEventListener(t, lazy, true);
     }
@@ -1596,7 +1622,7 @@ function saveCardOrder(grid) {
 }
 
 /**
- * Tap = run, long press = details, drag = reorder.
+ * Tap = run, long press = details. With onReorder (sorting mode): drag = reorder.
  * Mouse: drag starts after moving a few pixels with the button held. Right-click = details.
  * Touch: hold to lift the card, then move to drag; hold and let go without moving = details.
  */
@@ -1682,7 +1708,7 @@ function bindCard(node, onTap, onLong, onReorder) {
             navigator.vibrate?.(12);
             if (pointerType !== 'mouse' && onReorder) node.classList.add('qrs-lifted');
             else { suppressClick = true; onLong(); }
-        }, 450);
+        }, onReorder ? 180 : 450); // sorting: a short hold is enough to tell a drag from a scroll
     });
     node.addEventListener('pointermove', e => {
         if (dragging || !down || e.pointerId !== pid) return; // drag moves are handled on the document
@@ -1690,6 +1716,7 @@ function bindCard(node, onTap, onLong, onReorder) {
         const limit = pointerType === 'mouse' ? 6 : 14;
         const moved = Math.abs(e.clientX - sx) > limit || Math.abs(e.clientY - sy) > limit;
         if (!moved) return;
+        if (!onReorder) { clearTimeout(timer); return; } // locked: moving is only ever a scroll
         if (pointerType === 'mouse' && e.buttons === 1 && !armed) { startDrag(e); moveDrag(e); return; }
         if (pointerType !== 'mouse' && armed) { startDrag(e); moveDrag(e); return; }
         clearTimeout(timer); // finger moved before the hold finished: it's a scroll
@@ -1824,6 +1851,7 @@ function openDetail(item) {
         <button class="qrs-btn qrs-btn-main" data-act="run">▶ 실행</button>
         <button class="qrs-btn" data-act="fav">${fav ? '★ 즐겨찾기 해제' : '☆ 즐겨찾기'}</button>
         <button class="qrs-btn" data-act="edit">✏️ 편집</button>
+        <button class="qrs-btn" data-act="sortcards" title="책장에서 카드 순서를 바꿔요">↕️ 순서 바꾸기</button>
         <button class="qrs-btn" data-act="hideqr" title="이 버튼 하나만 책장에서 안 보이게 해요 (원본은 그대로)">🙈 이 QR만 숨기기</button>
         <button class="qrs-btn" data-act="hideset" title="이 QR이 들어 있는 세트 전체를 책장에서 안 보이게 해요 (원본은 그대로)">🙈 세트 통째로 숨기기</button>
         <button class="qrs-btn qrs-btn-danger" data-act="deleteqr" title="QR 원본을 아예 지워요">🗑 삭제</button>
@@ -1863,6 +1891,7 @@ function openDetail(item) {
             save(); renderFavStrip(); renderDrawer(); openDetail(item);
         }
         if (act === 'edit') { closeDrawer(); await qr.showEditor(); }
+        if (act === 'sortcards') { setSorting(true); return; }
         if (act === 'hideqr') {
             s.hiddenQrs = [...new Set([...(s.hiddenQrs ?? []), key])];
             save(); sheet.remove(); renderDrawer(); renderFavStrip();

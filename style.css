@@ -737,3 +737,7 @@ body.qrs-swipe .qrs-grab + .qrs-top { padding-top: 2px; }
 /* small text on a highlighted button: themes give <small> their own dark color, which vanishes on the accent color */
 #qrs_root#qrs_root .qrs-target-item.on small,
 #qrs_archive#qrs_archive .qrs-av-chips button.on small { color: inherit !important; opacity: 0.85; }
+/* sorting mode */
+.qrs-sortbar { margin: 0 10px 6px; padding: 6px 10px; border: 1px solid var(--qrs-accent); border-radius: 10px; display: flex; align-items: center; gap: 8px; font-size: 0.9em; }
+.qrs-sortbar > span { flex: 1; min-width: 0; }
+#qrs_root .qrs-sorting .qrs-card { border-style: dashed; }
